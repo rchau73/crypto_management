@@ -3,6 +3,7 @@ pub mod auth_service;
 pub mod compute_allocations;
 pub mod history_service;
 pub mod portfolio_service;
+pub mod sources;
 pub mod targets_service;
 pub mod trade_service;
 pub mod user_service;

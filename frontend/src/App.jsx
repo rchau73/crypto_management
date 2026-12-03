@@ -157,7 +157,7 @@ function Dashboard({ user, portfolio, onLogout }) {
             />
           )}
           {page === "history" && <DashboardTab />}
-          {page === "targets" && <TargetsTab params={route.params} onParamsChange={setParams} />}
+          {page === "targets" && <TargetsTab params={route.params} onParamsChange={setParams} allocations={allocations} />}
           {page === "settings" && <SettingsTab user={user} params={route.params} onParamsChange={setParams} />}
         </Container>
       </Box>

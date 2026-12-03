@@ -81,6 +81,7 @@ impl From<TargetsError> for ApiError {
         match e {
             TargetsError::Invalid(message) => ApiError::bad_request(message),
             TargetsError::NotFound(message) => ApiError::not_found(message),
+            TargetsError::Conflict(message) => ApiError::new(StatusCode::CONFLICT, message),
             TargetsError::Repo(e) => ApiError::internal(e),
         }
     }

@@ -19,6 +19,7 @@ use crate::domain::models::{
     TradeRecord, TradeSide, TransferRecord,
 };
 use crate::domain::repository::{PortfolioRepo, RepoError, StaleSource};
+use crate::usecases::sources::{find_source, position_sources, source_name};
 use crate::usecases::validation::{check_asset_class, check_not_blank};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -392,29 +393,6 @@ fn same_source(a: &LedgerEntry, b: &LedgerEntry) -> bool {
     key(a) == key(b) && source_name(a.notes.as_deref()) == source_name(b.notes.as_deref())
 }
 
-/// The sources of the position `key` names. A group or BARCA typed in other
-/// capitals ("base" for "Base") is that position, not a new one; an exact
-/// match wins if both spellings are already stored.
-fn position_sources<'a>(
-    sources: &'a [PositionSource],
-    key: &PositionKey,
-) -> Vec<&'a PositionSource> {
-    let exact: Vec<_> = sources.iter().filter(|s| &s.key() == key).collect();
-    if !exact.is_empty() {
-        return exact;
-    }
-    sources
-        .iter()
-        .filter(|s| {
-            let k = s.key();
-            k.symbol == key.symbol
-                && k.asset_class == key.asset_class
-                && k.group_name.eq_ignore_ascii_case(&key.group_name)
-                && k.barca.eq_ignore_ascii_case(&key.barca)
-        })
-        .collect()
-}
-
 /// The trade's log row and its ledger changes (the traded source first,
 /// then the cash source if any).
 fn plan_trade(
@@ -488,12 +466,6 @@ fn check_positive(field: &str, value: f64) -> Result<(), String> {
     Ok(())
 }
 
-/// Blank and missing both mean "the unnamed source", as in the
-/// `wallet_allocations_current` view (`COALESCE(notes, '')`).
-fn source_name(notes: Option<&str>) -> &str {
-    notes.map(str::trim).unwrap_or("")
-}
-
 /// Whether `next_entry` may start a position that has no source yet.
 #[derive(Clone, Copy, PartialEq)]
 enum NewPosition {
@@ -547,16 +519,7 @@ fn next_entry(
         }
     };
     let wanted = source_name(target.source.as_deref());
-    // "binance" is the existing "Binance", not a second exchange; an exact
-    // match wins if both spellings are already stored.
-    let existing = of_position
-        .iter()
-        .find(|s| source_name(s.notes.as_deref()) == wanted)
-        .or_else(|| {
-            of_position
-                .iter()
-                .find(|s| source_name(s.notes.as_deref()).eq_ignore_ascii_case(wanted))
-        });
+    let existing = find_source(&of_position, wanted);
     let held = existing.map_or(0.0, |s| s.current_quantity);
 
     let mut quantity = held + change;

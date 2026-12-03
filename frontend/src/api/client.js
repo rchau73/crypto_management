@@ -183,16 +183,14 @@ export async function savePortfolioTargets(portfolioId, { rows, remove = [] }) {
   return parseJsonOrThrow(res, "Failed to save portfolio targets");
 }
 
-// Fixes the quantity of a position with exactly one source, immediately
-// (not part of "Save All"). The server refuses multi-source positions.
-export async function correctWalletQuantity(portfolioId, { symbol, group_name, barca, asset_class, current_quantity }) {
-  const res = await putJson(portfolioPath(portfolioId, "/targets/quantity"), {
-    symbol,
-    group_name,
-    barca,
-    asset_class,
-    current_quantity,
-  });
+// Sets one source (exchange/wallet) of a position to `current_quantity`,
+// immediately (not part of "Save All"). `source` names it ("" for the
+// unnamed one); leave it out for a position with a single source. Returns
+// { quantity_before, position_quantity } (the position's new total).
+export async function correctWalletQuantity(portfolioId, { symbol, group_name, barca, asset_class, current_quantity, source }) {
+  const body = { symbol, group_name, barca, asset_class, current_quantity };
+  if (source !== undefined) body.source = source;
+  const res = await putJson(portfolioPath(portfolioId, "/targets/quantity"), body);
   return parseJsonOrThrow(res, "Failed to correct quantity");
 }
 
@@ -211,8 +209,8 @@ export async function recordTrade(portfolioId, trade) {
   return parseJsonOrThrow(res, "Failed to record the trade");
 }
 
-// { trades, transfers, latest_at }: what Record trade and Move balance have
-// written, so the CSV import can warn before an older file puts the old
+// { trades, transfers, corrections, latest_at }: what Record trade, Move
+// balance and Corrigir have written, so the CSV import can warn before an older file puts the old
 // balances back.
 export async function fetchRecordedActivity(portfolioId) {
   const res = await apiFetch(portfolioPath(portfolioId, "/recorded_activity"));

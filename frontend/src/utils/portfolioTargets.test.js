@@ -7,9 +7,13 @@ import {
   canRemove,
   isKept,
   filterRows,
+  hasSources,
   parseNonNegative,
+  positionKey,
   quantityUnit,
   sortValue,
+  sourceShare,
+  sourcesByPosition,
   toSavePayload,
   toSaveRequest,
   uniqueSorted,
@@ -193,5 +197,47 @@ describe("removing and restoring", () => {
     ]);
     expect(request.rows.map((r) => r.symbol)).toEqual(["KEEP", "BACK"]);
     expect(request.remove).toEqual([{ symbol: "DROP", group_name: "Core", barca: null, asset_class: "crypto" }]);
+  });
+});
+
+describe("per-source helpers", () => {
+  const source = (symbol, notes, current_quantity, extra = {}) => ({
+    symbol,
+    group_name: "Holding",
+    barca: "Caixa",
+    asset_class: "crypto",
+    current_quantity,
+    notes,
+    ...extra,
+  });
+
+  it("hasSources is true only for a saved row with several sources", () => {
+    expect(hasSources(existing("USDT", 10))).toBe(true);
+    expect(hasSources(existing("BTC", 10, { source_count: 1 }))).toBe(false);
+    expect(hasSources({ ...blankRow(), source_count: 2 })).toBe(false);
+  });
+
+  it("positionKey treats a missing group or BARCA as empty", () => {
+    const row = { symbol: "X", group_name: null, barca: undefined, asset_class: "crypto" };
+    expect(positionKey(row)).toBe(positionKey({ ...row, group_name: "", barca: "" }));
+    expect(positionKey(row)).not.toBe(positionKey({ ...row, barca: "Caixa" }));
+  });
+
+  it("sourcesByPosition groups by position, biggest source first", () => {
+    const byKey = sourcesByPosition([
+      source("USDT", "GateIO", 400),
+      source("USDT", "Binance", 800),
+      source("USDT", null, 50),
+      source("USDT", "Binance", 5, { barca: "Base" }),
+    ]);
+    const caixa = byKey.get(positionKey(source("USDT", null, 0)));
+    expect(caixa.map((s) => s.notes)).toEqual(["Binance", "GateIO", null]);
+    expect(byKey.get(positionKey(source("USDT", null, 0, { barca: "Base" })))).toHaveLength(1);
+    expect(sourcesByPosition([]).size).toBe(0);
+  });
+
+  it("sourceShare is a percent of the total, or null when the total is 0", () => {
+    expect(sourceShare(800, 1250)).toBeCloseTo(64);
+    expect(sourceShare(0, 0)).toBeNull();
   });
 });

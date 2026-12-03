@@ -44,3 +44,11 @@ export function sortButtonSx(isActive) {
     p: 0,
   };
 }
+
+// Quantity boxes (Portfolio Targets): wide enough for a balance with 8
+// decimals (12,129.35123456) at 13px, with tabular, right-aligned digits so
+// a column of balances lines up and reads against an exchange screen.
+export const quantityFieldSx = {
+  width: 160,
+  "& input": { fontSize: 13, fontVariantNumeric: "tabular-nums", textAlign: "right" },
+};

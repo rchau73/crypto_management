@@ -12,6 +12,7 @@ vi.mock("../../hooks/useCurrentPortfolio", () => ({
 vi.mock("../../api/client", () => ({
   fetchBarcaTargets: vi.fn(),
   correctWalletQuantity: vi.fn(),
+  fetchPositionSources: vi.fn(),
 }));
 
 // The row that "+ Add Asset" appended (the last row of the table body).
@@ -40,6 +41,7 @@ describe("PortfolioTargetsTab", () => {
     vi.clearAllMocks();
     api.fetchBarcaTargets.mockResolvedValue([]);
     api.correctWalletQuantity.mockResolvedValue({ ok: true });
+    api.fetchPositionSources.mockResolvedValue([]);
   });
 
   it("lists existing rows", () => {
@@ -280,7 +282,7 @@ describe("PortfolioTargetsTab", () => {
     expect(await within(btcRow).findByText("BTC is held in 2 sources")).toBeInTheDocument();
   });
 
-  it("a multi-source row shows 'multi-fonte' even when its notes have no ' | '", () => {
+  it("a multi-source row shows its source count, not Corrigir, even when its notes have no ' | '", () => {
     // Regression: a NULL-notes source is invisible in the joined notes, so
     // the old " | " check offered Corrigir on 2-source rows.
     setupHook({
@@ -302,7 +304,167 @@ describe("PortfolioTargetsTab", () => {
 
     const btcRow = screen.getByDisplayValue("BTC").closest("tr");
     expect(within(btcRow).queryByRole("button", { name: "Corrigir" })).not.toBeInTheDocument();
-    expect(within(btcRow).getByText("multi-fonte")).toBeInTheDocument();
+    expect(within(btcRow).getByText("2 sources")).toBeInTheDocument();
+  });
+
+  describe("multi-source rows", () => {
+    // Invented figures: USDT held on two exchanges and one unnamed wallet.
+    const usdt = {
+      symbol: "USDT",
+      group_name: "Holding",
+      barca: "Caixa",
+      asset_class: "crypto",
+      target_percent: 60,
+      current_quantity: 1250,
+      last_price: 1,
+      notes: "Binance | GateIO",
+      source_count: 3,
+    };
+    const usdtSource = (notes, current_quantity) => ({ ...usdt, notes, current_quantity });
+    const sources = [usdtSource("GateIO", 400), usdtSource("Binance", 800), usdtSource(null, 50)];
+
+    function setupMulti() {
+      setupHook({
+        rows: [
+          usdt,
+          { symbol: "ETH", group_name: "Core", barca: "Base", asset_class: "crypto", target_percent: 40, current_quantity: 2, last_price: 5, notes: "", source_count: 1 },
+        ],
+      });
+      api.fetchPositionSources.mockResolvedValue(sources);
+    }
+    const usdtRow = () => screen.getByDisplayValue("USDT").closest("tr");
+    const expandButton = () => within(usdtRow()).getByRole("button", { name: /sources of USDT/ });
+
+    it("start collapsed and expand to one line per source, biggest first", async () => {
+      const user = userEvent.setup();
+      setupMulti();
+      render(<PortfolioTargetsTab />);
+
+      expect(expandButton()).toHaveAttribute("aria-expanded", "false");
+      expect(screen.queryByText("Binance")).not.toBeInTheDocument();
+
+      await user.click(expandButton());
+
+      expect(expandButton()).toHaveAttribute("aria-expanded", "true");
+      const lines = await screen.findAllByTestId(/^source-USDT-/);
+      expect(lines.map((l) => l.dataset.testid)).toEqual([
+        "source-USDT-Binance",
+        "source-USDT-GateIO",
+        "source-USDT-No exchange named",
+      ]);
+      expect(within(lines[0]).getByDisplayValue("800")).toBeInTheDocument();
+      expect(within(lines[0]).getByText("64.0% of USDT")).toBeInTheDocument();
+      // Source lines carry no target or remove action.
+      expect(within(lines[0]).queryByRole("button", { name: "Remove" })).not.toBeInTheDocument();
+
+      await user.click(expandButton());
+      expect(screen.queryByTestId("source-USDT-Binance")).not.toBeInTheDocument();
+    });
+
+    it("corrects one source, naming the account and exchange, and updates the row total", async () => {
+      const user = userEvent.setup();
+      setupMulti();
+      api.correctWalletQuantity.mockResolvedValue({ quantity_before: 800, position_quantity: 1200 });
+      render(<PortfolioTargetsTab />);
+      await user.click(expandButton());
+
+      const binance = await screen.findByTestId("source-USDT-Binance");
+      await user.click(within(binance).getByRole("button", { name: "Corrigir USDT on Binance" }));
+      const input = within(binance).getByRole("spinbutton", { name: "New quantity for USDT · Binance in Test" });
+      await user.clear(input);
+      await user.type(input, "750");
+      expect(within(binance).getByText(/USDT · Binance in Test · saved right away/)).toBeInTheDocument();
+      expect(within(binance).getByText("800 → 750 · total 1,250 → 1,200")).toBeInTheDocument();
+      await user.click(within(binance).getByRole("button", { name: "Salvar" }));
+
+      await waitFor(() =>
+        expect(api.correctWalletQuantity).toHaveBeenCalledWith(7, {
+          symbol: "USDT",
+          group_name: "Holding",
+          barca: "Caixa",
+          asset_class: "crypto",
+          current_quantity: 750,
+          source: "Binance",
+        })
+      );
+      expect(await within(usdtRow()).findByDisplayValue("1200")).toBeInTheDocument();
+      // The lines are fetched again so they show the new balance.
+      expect(api.fetchPositionSources).toHaveBeenCalledTimes(2);
+    });
+
+    it("the unnamed source is corrected with an empty source name", async () => {
+      const user = userEvent.setup();
+      setupMulti();
+      render(<PortfolioTargetsTab />);
+      await user.click(expandButton());
+
+      const unnamed = await screen.findByTestId("source-USDT-No exchange named");
+      await user.click(within(unnamed).getByRole("button", { name: /Corrigir/ }));
+      await user.clear(within(unnamed).getByRole("spinbutton", { name: /New quantity/ }));
+      await user.type(within(unnamed).getByRole("spinbutton", { name: /New quantity/ }), "0");
+      await user.click(within(unnamed).getByRole("button", { name: "Salvar" }));
+
+      await waitFor(() =>
+        expect(api.correctWalletQuantity).toHaveBeenCalledWith(7, expect.objectContaining({ source: "", current_quantity: 0 }))
+      );
+      // Without a total from the server, the row works it out: 1250 - 50 + 0.
+      expect(await within(usdtRow()).findByDisplayValue("1200")).toBeInTheDocument();
+    });
+
+    it("a source correction keeps unsaved Target % edits", async () => {
+      const user = userEvent.setup();
+      setupMulti();
+      render(<PortfolioTargetsTab />);
+      const ethTarget = within(screen.getByDisplayValue("ETH").closest("tr")).getAllByRole("spinbutton")[0];
+      await user.clear(ethTarget);
+      await user.type(ethTarget, "77");
+
+      await user.click(expandButton());
+      const gate = await screen.findByTestId("source-USDT-GateIO");
+      await user.click(within(gate).getByRole("button", { name: /Corrigir/ }));
+      await user.click(within(gate).getByRole("button", { name: "Salvar" }));
+
+      await waitFor(() => expect(api.correctWalletQuantity).toHaveBeenCalled());
+      expect(ethTarget).toHaveValue(77);
+    });
+
+    it("shows a refused source correction inline, on that line", async () => {
+      const user = userEvent.setup();
+      setupMulti();
+      api.correctWalletQuantity.mockRejectedValue(new Error("This balance changed while saving"));
+      render(<PortfolioTargetsTab />);
+      await user.click(expandButton());
+
+      const binance = await screen.findByTestId("source-USDT-Binance");
+      await user.click(within(binance).getByRole("button", { name: /Corrigir/ }));
+      await user.click(within(binance).getByRole("button", { name: "Salvar" }));
+
+      expect(await within(binance).findByRole("alert")).toHaveTextContent("This balance changed while saving");
+      expect(within(usdtRow()).getByDisplayValue("1250")).toBeInTheDocument();
+    });
+
+    it("'Show every source' expands and collapses every multi-source row", async () => {
+      const user = userEvent.setup();
+      setupMulti();
+      render(<PortfolioTargetsTab />);
+
+      await user.click(screen.getByRole("checkbox", { name: "Show every source (1 row)" }));
+      expect(await screen.findByTestId("source-USDT-Binance")).toBeInTheDocument();
+      expect(expandButton()).toHaveAttribute("aria-expanded", "true");
+
+      await user.click(screen.getByRole("checkbox", { name: "Show every source (1 row)" }));
+      expect(screen.queryByTestId("source-USDT-Binance")).not.toBeInTheDocument();
+    });
+
+    it("says so on the expanded row when the sources can't be loaded", async () => {
+      const user = userEvent.setup();
+      setupMulti();
+      api.fetchPositionSources.mockRejectedValue(new Error("network down"));
+      render(<PortfolioTargetsTab />);
+      await user.click(expandButton());
+
+      expect(await screen.findByText("Couldn't load the sources: network down")).toBeInTheDocument();
+    });
   });
 
   it("adding a new row requires a symbol before Save is enabled", async () => {

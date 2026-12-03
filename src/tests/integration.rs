@@ -624,6 +624,53 @@ async fn correcting_quantity_works_for_one_source_and_is_refused_for_several() {
 }
 
 #[tokio::test]
+async fn correcting_one_source_of_a_multi_source_position() {
+    let app = default_app().await;
+    let manager = login(&app, "manager").await;
+    let body = |source: &str, qty: f64| json!({ "symbol": "BTC", "group_name": "Base", "barca": "Base", "asset_class": "crypto", "current_quantity": qty, "source": source });
+    let correct = |payload: Value| {
+        with_json(
+            "PUT",
+            "/api/portfolios/1/targets/quantity",
+            &manager,
+            payload,
+        )
+    };
+
+    // BTC is Ledger 1.0 + Binance 0.5; "binance" is the stored "Binance".
+    let (status, outcome) = send(&app, correct(body("binance", 0.25))).await;
+    assert_eq!(status, StatusCode::OK, "{outcome}");
+    assert_eq!(outcome["quantity_before"], 0.5);
+    assert_eq!(outcome["position_quantity"], 1.25);
+    assert_eq!(btc_quantity(&app, &manager).await, 1.25);
+
+    let (_, sources) = send(&app, get("/api/portfolios/1/sources", &manager)).await;
+    let btc: Vec<(&str, f64)> = sources
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["symbol"] == "BTC")
+        .map(|s| {
+            (
+                s["notes"].as_str().unwrap(),
+                s["current_quantity"].as_f64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(btc, [("Binance", 0.25), ("Ledger", 1.0)]);
+
+    // A source BTC doesn't have isn't created.
+    let (status, _) = send(&app, correct(body("Kraken", 1.0))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(btc_quantity(&app, &manager).await, 1.25);
+
+    // The CSV import's warning counts corrections too.
+    let (_, activity) = send(&app, get("/api/portfolios/1/recorded_activity", &manager)).await;
+    assert_eq!(activity["corrections"], 1);
+    assert!(activity["latest_at"].is_string());
+}
+
+#[tokio::test]
 async fn recording_a_trade_moves_that_exchange_and_the_allocations_follow() {
     let app = default_app().await;
     let trade = |qty: f64| {

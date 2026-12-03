@@ -49,8 +49,8 @@ describe("ActionsBar", () => {
 
     await user.upload(document.querySelector('input[type="file"]'), csvFile("2026-11-01T10:00:00Z"));
 
-    expect(await screen.findByRole("dialog", { name: "This file may undo trades or moves recorded in Spouse" })).toBeInTheDocument();
-    expect(screen.getByText(/move was recorded on 2026-11-03 14:20:00 \(BRT\), after wallet.csv was saved/)).toBeInTheDocument();
+    expect(await screen.findByRole("dialog", { name: "This file may undo changes recorded in Spouse" })).toBeInTheDocument();
+    expect(screen.getByText(/correction was recorded on 2026-11-03 14:20:00 \(BRT\), after wallet.csv was saved/)).toBeInTheDocument();
     expect(fetchRecordedActivity).toHaveBeenCalledWith(2);
     expect(onImport).not.toHaveBeenCalled();
 
@@ -93,7 +93,7 @@ describe("ActionsBar", () => {
 
     await user.upload(document.querySelector('input[type="file"]'), csvFile("2026-11-04T09:00:00Z"));
 
-    expect(await screen.findByText(/Couldn't check the trades and moves recorded in Spouse/)).toBeInTheDocument();
+    expect(await screen.findByText(/Couldn't check the trades, moves and corrections recorded in Spouse/)).toBeInTheDocument();
   });
 
   it("does not call onImport when the file input is cleared without a selection", () => {
