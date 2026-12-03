@@ -162,13 +162,14 @@ impl PositionSource {
     }
 }
 
-/// What "Record trade" and "Move balance" have written to a portfolio, so
-/// the import can warn that an older CSV would put back the balances from
-/// before.
+/// What "Record trade", "Move balance" and "Corrigir" have written to a
+/// portfolio, so the import can warn that an older CSV would put back the
+/// balances from before.
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
 pub struct RecordedActivity {
     pub trades: i64,
     pub transfers: i64,
+    pub corrections: i64,
     /// When the latest one was recorded (UTC, ISO 8601), if any.
     pub latest_at: Option<String>,
 }
@@ -235,6 +236,22 @@ pub struct TransferRecord {
     pub to_source: Option<String>,
     pub quantity_sent: f64,
     pub quantity_received: f64,
+    pub recorded_by: Option<i64>,
+}
+
+/// One row of the `corrections` log: one source of a position set to the
+/// quantity the manager typed ("Corrigir" on Portfolio Targets). The new
+/// quantity itself is a ledger row written in the same transaction.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CorrectionRecord {
+    pub symbol: String,
+    pub group_name: Option<String>,
+    pub barca: Option<String>,
+    pub asset_class: String,
+    /// The exchange/wallet (ledger `notes`) corrected; None is unnamed.
+    pub source: Option<String>,
+    pub quantity_before: f64,
+    pub quantity_after: f64,
     pub recorded_by: Option<i64>,
 }
 

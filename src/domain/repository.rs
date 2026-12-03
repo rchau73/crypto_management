@@ -7,8 +7,8 @@
 //! what keeps separate wallets from mixing.
 
 use crate::domain::models::{
-    AllocationSnapshot, AssetHistoryRow, BarcaHistoryRow, BarcaTarget, GroupHistoryRow,
-    LedgerEntry, NewBarcaTarget, NewPortfolioTarget, PortfolioAccess, PortfolioId,
+    AllocationSnapshot, AssetHistoryRow, BarcaHistoryRow, BarcaTarget, CorrectionRecord,
+    GroupHistoryRow, LedgerEntry, NewBarcaTarget, NewPortfolioTarget, PortfolioAccess, PortfolioId,
     PortfolioSummary, PositionKey, PositionSource, RecordedActivity, RefreshToken, SourceChange,
     TotalHistoryRow, TradeRecord, TransferRecord, User, WalletPosition,
 };
@@ -126,8 +126,17 @@ pub trait PortfolioRepo: Send + Sync {
         changes: &[SourceChange],
     ) -> RepoResult<()>;
 
-    /// How many trades and moves the portfolio has recorded, and the latest
-    /// one's time.
+    /// Logs `correction` and appends its ledger row, in one transaction,
+    /// with the same `StaleSource` check as `record_trade`.
+    async fn record_correction(
+        &self,
+        portfolio: PortfolioId,
+        correction: &CorrectionRecord,
+        change: &SourceChange,
+    ) -> RepoResult<()>;
+
+    /// How many trades, moves and corrections the portfolio has recorded,
+    /// and the latest one's time.
     async fn fetch_recorded_activity(&self, portfolio: PortfolioId)
     -> RepoResult<RecordedActivity>;
 }

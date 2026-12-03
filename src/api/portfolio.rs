@@ -10,7 +10,9 @@ use crate::domain::models::{
     BarcaTarget, NewBarcaTarget, PositionSource, PricedReport, RecordedActivity, WalletPosition,
 };
 use crate::usecases::history_service::HistoryLevel;
-use crate::usecases::targets_service::{PositionRef, QuantityCorrection, TargetRow};
+use crate::usecases::targets_service::{
+    CorrectionOutcome, PositionRef, QuantityCorrection, TargetRow,
+};
 use crate::usecases::trade_service::{
     TradeOutcome, TradeRequest, TransferOutcome, TransferRequest,
 };
@@ -107,20 +109,19 @@ pub async fn save_portfolio_targets(
     Ok(Json(json!({ "ok": true, "rows": row_count })))
 }
 
-#[tracing::instrument(skip_all, fields(user_id = scope.user.user_id, portfolio_id = %scope.portfolio, symbol = %payload.symbol))]
+/// Fixes one source's quantity (logged, so the CSV import can warn).
+#[tracing::instrument(skip_all, fields(user_id = scope.user.user_id, portfolio_id = %scope.portfolio, symbol = %payload.symbol, source = ?payload.source))]
 pub async fn correct_quantity(
     scope: PortfolioScope,
     State(state): State<AppState>,
     Json(payload): Json<QuantityCorrection>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<CorrectionOutcome>> {
     scope.require_manage()?;
-    let new_quantity = payload.current_quantity;
-    state
+    let outcome = state
         .targets
-        .correct_quantity(scope.portfolio, payload)
+        .correct_quantity(scope.portfolio, payload, Some(scope.user.user_id))
         .await?;
-    info!(new_quantity, "Corrected position quantity");
-    Ok(Json(json!({ "ok": true })))
+    Ok(Json(outcome))
 }
 
 /// Every source (exchange/wallet) of every position, with its quantity.

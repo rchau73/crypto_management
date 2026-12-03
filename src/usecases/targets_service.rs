@@ -1,18 +1,19 @@
-//! Editing portfolio targets, BARCA targets and single-source quantities
+//! Editing portfolio targets, BARCA targets and source quantities
 //! (the Manager "Portfolio Targets" / "BARCA Targets" tabs).
 //!
 //! Every save is validated up front, so a bad request never touches the
 //! database, and then written in a single transaction.
 
 use crate::domain::models::{
-    BarcaTarget, LedgerEntry, NewBarcaTarget, NewPortfolioTarget, PortfolioId, PositionKey,
-    WalletPosition,
+    BarcaTarget, CorrectionRecord, LedgerEntry, NewBarcaTarget, NewPortfolioTarget, PortfolioId,
+    PositionKey, PositionSource, SourceChange, WalletPosition,
 };
-use crate::domain::repository::{BarcaTargetRepo, PortfolioRepo, RepoError};
+use crate::domain::repository::{BarcaTargetRepo, PortfolioRepo, RepoError, StaleSource};
+use crate::usecases::sources::{find_source, position_sources};
 use crate::usecases::validation::{
     check_asset_class, check_not_blank, check_percent, check_quantity, check_sums_to_100,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
@@ -21,15 +22,19 @@ use std::sync::Arc;
 pub enum TargetsError {
     /// The request itself is wrong (HTTP 400). The message says why.
     Invalid(String),
-    /// The position to correct doesn't exist (HTTP 404).
+    /// The position or source to correct doesn't exist (HTTP 404).
     NotFound(String),
+    /// The source changed while the correction was being written (HTTP 409).
+    Conflict(String),
     Repo(RepoError),
 }
 
 impl fmt::Display for TargetsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            TargetsError::Invalid(message) | TargetsError::NotFound(message) => {
+            TargetsError::Invalid(message)
+            | TargetsError::NotFound(message)
+            | TargetsError::Conflict(message) => {
                 write!(f, "{message}")
             }
             TargetsError::Repo(e) => write!(f, "{e}"),
@@ -108,7 +113,7 @@ impl PositionRef {
     }
 }
 
-/// A request to fix the quantity of one position.
+/// A request to fix the quantity of one source of a position.
 #[derive(Debug, Clone, Deserialize)]
 pub struct QuantityCorrection {
     pub symbol: String,
@@ -116,6 +121,47 @@ pub struct QuantityCorrection {
     pub barca: Option<String>,
     pub asset_class: String,
     pub current_quantity: f64,
+    /// The exchange/wallet to fix ("" for the unnamed one). Missing: the
+    /// position's only source.
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
+/// What a correction changed: the source's quantity before it, and the
+/// position's new total (every source summed).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct CorrectionOutcome {
+    pub quantity_before: f64,
+    pub position_quantity: f64,
+}
+
+/// The source a correction is for: the one it names, or the position's
+/// only source when it names none.
+fn pick_source<'a>(
+    of_position: &[&'a PositionSource],
+    correction: &QuantityCorrection,
+) -> Result<&'a PositionSource, TargetsError> {
+    match correction.source.as_deref() {
+        Some(wanted) => find_source(of_position, wanted).ok_or_else(|| {
+            let name = if wanted.trim().is_empty() {
+                "an unnamed source".to_string()
+            } else {
+                format!("a source named \"{}\"", wanted.trim())
+            };
+            TargetsError::NotFound(format!(
+                "{} has no {name}; use Record trade or Move balance to add one",
+                correction.symbol
+            ))
+        }),
+        None => match of_position {
+            [only] => Ok(*only),
+            _ => Err(TargetsError::Invalid(format!(
+                "{} is held in {} sources; say which one to correct",
+                correction.symbol,
+                of_position.len()
+            ))),
+        },
+    }
 }
 
 impl QuantityCorrection {
@@ -235,15 +281,21 @@ impl TargetsService {
         Ok(())
     }
 
-    /// Sets the quantity of a position that has exactly one source, by
-    /// appending a new ledger row for that source (which supersedes the old
-    /// one). A multi-source position is refused: there is no way to know
-    /// which source the new number belongs to.
+    /// Sets one source of a position to the quantity the manager typed, by
+    /// logging the correction and appending a ledger row for that source
+    /// (which supersedes its old one), in one transaction.
+    ///
+    /// `correction.source` names the exchange/wallet ("" for the unnamed
+    /// one). Without it, the position must have exactly one source: there
+    /// is no way to know which source the new number belongs to. Only an
+    /// existing source can be corrected; a new exchange comes from Record
+    /// trade or Move balance.
     pub async fn correct_quantity(
         &self,
         portfolio: PortfolioId,
         correction: QuantityCorrection,
-    ) -> Result<(), TargetsError> {
+        recorded_by: Option<i64>,
+    ) -> Result<CorrectionOutcome, TargetsError> {
         check_asset_class(&correction.asset_class)?;
         check_quantity(correction.current_quantity)?;
 
@@ -259,28 +311,68 @@ impl TargetsService {
             .ok_or_else(|| {
                 TargetsError::NotFound(format!("no position for {}", correction.symbol))
             })?;
-        if position.source_count != 1 {
-            return Err(TargetsError::Invalid(format!(
-                "{} is held in {} sources; correct each source through a CSV import instead",
-                correction.symbol, position.source_count
-            )));
-        }
+        let sources = self.portfolio.fetch_position_sources(portfolio).await?;
+        let of_position = position_sources(&sources, &key);
+        let source = pick_source(&of_position, &correction)?;
 
+        let before = source.current_quantity;
+        let after = correction.current_quantity;
         let entry = LedgerEntry {
-            symbol: position.symbol,
-            group_name: position.group_name,
-            barca: position.barca,
-            asset_class: position.asset_class,
-            current_quantity: correction.current_quantity,
+            // The source's own key and notes, exactly as stored (NULL vs
+            // ''), so the new row replaces that source instead of being
+            // added as a second one.
+            symbol: source.symbol.clone(),
+            group_name: source.group_name.clone(),
+            barca: source.barca.clone(),
+            asset_class: source.asset_class.clone(),
+            current_quantity: after,
             last_price: position.last_price,
-            // The single source's own notes, so the new row replaces that
-            // source instead of being added as a second one.
-            notes: position.notes,
+            notes: source.notes.clone(),
         };
+        let record = CorrectionRecord {
+            symbol: entry.symbol.clone(),
+            group_name: entry.group_name.clone(),
+            barca: entry.barca.clone(),
+            asset_class: entry.asset_class.clone(),
+            source: entry.notes.clone(),
+            quantity_before: before,
+            quantity_after: after,
+            recorded_by,
+        };
+        let change = SourceChange { entry, before };
         self.portfolio
-            .append_ledger_entries(portfolio, &[entry])
-            .await?;
-        Ok(())
+            .record_correction(portfolio, &record, &change)
+            .await
+            .map_err(|e| {
+                if e.downcast_ref::<StaleSource>().is_some() {
+                    TargetsError::Conflict(
+                        "This balance changed while saving (another tab or an import?). \
+                         Check it and try again."
+                            .into(),
+                    )
+                } else {
+                    TargetsError::Repo(e)
+                }
+            })?;
+
+        let others: f64 = of_position
+            .iter()
+            .filter(|s| !std::ptr::eq(**s, source))
+            .map(|s| s.current_quantity)
+            .sum();
+        let outcome = CorrectionOutcome {
+            quantity_before: before,
+            position_quantity: others + after,
+        };
+        tracing::info!(
+            symbol = %record.symbol,
+            source = record.source.as_deref().unwrap_or(""),
+            before,
+            after,
+            position_quantity = outcome.position_quantity,
+            "Corrected source quantity"
+        );
+        Ok(outcome)
     }
 
     pub async fn list_barca_targets(
@@ -392,7 +484,26 @@ mod tests {
             barca: Some("Base".to_string()),
             asset_class: "crypto".to_string(),
             current_quantity: quantity,
+            source: None,
         }
+    }
+
+    fn source_correction(symbol: &str, source: &str, quantity: f64) -> QuantityCorrection {
+        QuantityCorrection {
+            source: Some(source.to_string()),
+            ..correction(symbol, quantity)
+        }
+    }
+
+    /// The latest quantity of each source of `symbol`, by name.
+    async fn source_quantities(repo: &SqliteRepo, symbol: &str) -> Vec<(String, f64)> {
+        repo.fetch_position_sources(PORTFOLIO)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|s| s.symbol == symbol)
+            .map(|s| (s.notes.unwrap_or_default(), s.current_quantity))
+            .collect()
     }
 
     async fn assert_rejected_and_nothing_written(
@@ -667,7 +778,7 @@ mod tests {
             .unwrap();
 
         service
-            .correct_quantity(PORTFOLIO, correction("HGRU11", 67.0))
+            .correct_quantity(PORTFOLIO, correction("HGRU11", 67.0), None)
             .await
             .unwrap();
 
@@ -684,7 +795,7 @@ mod tests {
             .unwrap();
 
         service
-            .correct_quantity(PORTFOLIO, correction("BTC", 2.0))
+            .correct_quantity(PORTFOLIO, correction("BTC", 2.0), None)
             .await
             .unwrap();
 
@@ -706,7 +817,7 @@ mod tests {
         .unwrap();
 
         let err = service
-            .correct_quantity(PORTFOLIO, correction("BTC", 5.0))
+            .correct_quantity(PORTFOLIO, correction("BTC", 5.0), None)
             .await
             .unwrap_err();
 
@@ -718,10 +829,158 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn correcting_one_source_leaves_the_others_untouched_and_is_logged() {
+        let (repo, service) = setup().await;
+        repo.append_ledger_entries(
+            PORTFOLIO,
+            &[
+                entry("USDT", 800.0, Some("Binance")),
+                entry("USDT", 400.0, Some("GateIO")),
+                entry("USDT", 50.0, None),
+            ],
+        )
+        .await
+        .unwrap();
+
+        let outcome = service
+            .correct_quantity(PORTFOLIO, source_correction("USDT", "Binance", 750.0), None)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            outcome,
+            CorrectionOutcome {
+                quantity_before: 800.0,
+                position_quantity: 1200.0
+            }
+        );
+        assert_eq!(
+            source_quantities(&repo, "USDT").await,
+            vec![
+                ("".to_string(), 50.0),
+                ("Binance".to_string(), 750.0),
+                ("GateIO".to_string(), 400.0)
+            ]
+        );
+        let position = &repo.fetch_positions(PORTFOLIO).await.unwrap()[0];
+        assert_eq!(position.current_quantity, 1200.0);
+        assert_eq!(position.source_count, 3, "no source added");
+
+        let activity = repo.fetch_recorded_activity(PORTFOLIO).await.unwrap();
+        assert_eq!(activity.corrections, 1);
+        assert!(activity.latest_at.is_some());
+        let (source, before, after): (Option<String>, f64, f64) =
+            sqlx::query_as("SELECT source, quantity_before, quantity_after FROM corrections")
+                .fetch_one(repo.pool())
+                .await
+                .unwrap();
+        assert_eq!(
+            (source.as_deref(), before, after),
+            (Some("Binance"), 800.0, 750.0)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_source_is_found_ignoring_case_and_the_unnamed_one_by_an_empty_name() {
+        let (repo, service) = setup().await;
+        repo.append_ledger_entries(
+            PORTFOLIO,
+            &[
+                entry("USDT", 800.0, Some("Binance")),
+                entry("USDT", 50.0, None),
+            ],
+        )
+        .await
+        .unwrap();
+
+        service
+            .correct_quantity(PORTFOLIO, source_correction("USDT", "binance", 700.0), None)
+            .await
+            .unwrap();
+        service
+            .correct_quantity(PORTFOLIO, source_correction("USDT", "", 0.0), None)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            source_quantities(&repo, "USDT").await,
+            vec![("".to_string(), 0.0), ("Binance".to_string(), 700.0)],
+            "the stored spelling is kept: no second Binance"
+        );
+    }
+
+    #[tokio::test]
+    async fn correcting_a_source_the_position_does_not_have_is_not_found() {
+        let (repo, service) = setup().await;
+        repo.append_ledger_entries(
+            PORTFOLIO,
+            &[
+                entry("USDT", 800.0, Some("Binance")),
+                entry("USDT", 1.0, Some("GateIO")),
+            ],
+        )
+        .await
+        .unwrap();
+
+        for name in ["Kraken", ""] {
+            let err = service
+                .correct_quantity(PORTFOLIO, source_correction("USDT", name, 10.0), None)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, TargetsError::NotFound(_)), "{name}: {err:?}");
+            assert!(err.to_string().contains("Record trade"), "{err}");
+        }
+        assert_eq!(source_quantities(&repo, "USDT").await.len(), 2);
+        assert_eq!(
+            repo.fetch_recorded_activity(PORTFOLIO)
+                .await
+                .unwrap()
+                .corrections,
+            0,
+            "nothing logged"
+        );
+    }
+
+    #[tokio::test]
+    async fn correcting_a_source_of_a_removed_position_brings_it_back() {
+        let (repo, service) = setup().await;
+        repo.append_ledger_entries(
+            PORTFOLIO,
+            &[
+                entry("USDT", 0.0, Some("Binance")),
+                entry("USDT", 0.0, Some("GateIO")),
+            ],
+        )
+        .await
+        .unwrap();
+        let usdt = PositionRef {
+            symbol: "USDT".into(),
+            group_name: Some("Core".into()),
+            barca: Some("Base".into()),
+            asset_class: "crypto".into(),
+        };
+        service
+            .save_portfolio_targets(PORTFOLIO, vec![row("BTC", 100.0)], vec![usdt], None)
+            .await
+            .unwrap();
+        let usdt_listed =
+            |positions: Vec<WalletPosition>| positions.into_iter().find(|p| p.symbol == "USDT");
+        assert!(usdt_listed(repo.fetch_positions(PORTFOLIO).await.unwrap()).is_none());
+
+        service
+            .correct_quantity(PORTFOLIO, source_correction("USDT", "GateIO", 5.0), None)
+            .await
+            .unwrap();
+
+        let usdt = usdt_listed(repo.fetch_positions(PORTFOLIO).await.unwrap()).unwrap();
+        assert_eq!(usdt.current_quantity, 5.0);
+    }
+
+    #[tokio::test]
     async fn correcting_an_unknown_position_is_not_found() {
         let (_, service) = setup().await;
         let err = service
-            .correct_quantity(PORTFOLIO, correction("GHOST", 1.0))
+            .correct_quantity(PORTFOLIO, correction("GHOST", 1.0), None)
             .await
             .unwrap_err();
         assert!(matches!(err, TargetsError::NotFound(_)));
@@ -737,7 +996,10 @@ mod tests {
         let mut bad_class = correction("BTC", 1.0);
         bad_class.asset_class = "nope".to_string();
         for bad in [correction("BTC", -1.0), bad_class] {
-            let err = service.correct_quantity(PORTFOLIO, bad).await.unwrap_err();
+            let err = service
+                .correct_quantity(PORTFOLIO, bad, None)
+                .await
+                .unwrap_err();
             assert!(matches!(err, TargetsError::Invalid(_)));
         }
     }

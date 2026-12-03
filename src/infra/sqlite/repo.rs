@@ -5,8 +5,8 @@
 //! forgets it fails instead of landing in another portfolio.
 
 use crate::domain::models::{
-    AllocationSnapshot, AssetHistoryRow, BarcaHistoryRow, BarcaTarget, GroupHistoryRow,
-    LedgerEntry, NewBarcaTarget, NewPortfolioTarget, PortfolioAccess, PortfolioId,
+    AllocationSnapshot, AssetHistoryRow, BarcaHistoryRow, BarcaTarget, CorrectionRecord,
+    GroupHistoryRow, LedgerEntry, NewBarcaTarget, NewPortfolioTarget, PortfolioAccess, PortfolioId,
     PortfolioSummary, PositionKey, PositionSource, RecordedActivity, RefreshToken, SourceChange,
     TotalHistoryRow, TradeRecord, TransferRecord, User, WalletPosition,
 };
@@ -375,25 +375,61 @@ impl PortfolioRepo for SqliteRepo {
         Ok(())
     }
 
+    async fn record_correction(
+        &self,
+        portfolio: PortfolioId,
+        correction: &CorrectionRecord,
+        change: &SourceChange,
+    ) -> RepoResult<()> {
+        let mut tx = self.pool.begin().await?;
+        // The log row goes first: it takes the write lock before the
+        // source is checked (see apply_source_changes).
+        sqlx::query(
+            "INSERT INTO corrections \
+             (portfolio_id, symbol, group_name, barca, asset_class, source, \
+              quantity_before, quantity_after, recorded_by) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )
+        .bind(portfolio)
+        .bind(&correction.symbol)
+        .bind(&correction.group_name)
+        .bind(&correction.barca)
+        .bind(&correction.asset_class)
+        .bind(&correction.source)
+        .bind(correction.quantity_before)
+        .bind(correction.quantity_after)
+        .bind(correction.recorded_by)
+        .execute(&mut *tx)
+        .await?;
+        apply_source_changes(&mut tx, portfolio, std::slice::from_ref(change)).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn fetch_recorded_activity(
         &self,
         portfolio: PortfolioId,
     ) -> RepoResult<RecordedActivity> {
-        let (trades, transfers, latest_at): (i64, i64, Option<String>) = sqlx::query_as(
-            "SELECT \
+        let (trades, transfers, corrections, latest_at): (i64, i64, i64, Option<String>) =
+            sqlx::query_as(
+                "SELECT \
                  (SELECT COUNT(*) FROM trades WHERE portfolio_id = ?1), \
                  (SELECT COUNT(*) FROM transfers WHERE portfolio_id = ?1), \
+                 (SELECT COUNT(*) FROM corrections WHERE portfolio_id = ?1), \
                  (SELECT MAX(created_at) FROM ( \
                      SELECT created_at FROM trades WHERE portfolio_id = ?1 \
                      UNION ALL \
-                     SELECT created_at FROM transfers WHERE portfolio_id = ?1))",
-        )
-        .bind(portfolio)
-        .fetch_one(&self.pool)
-        .await?;
+                     SELECT created_at FROM transfers WHERE portfolio_id = ?1 \
+                     UNION ALL \
+                     SELECT created_at FROM corrections WHERE portfolio_id = ?1))",
+            )
+            .bind(portfolio)
+            .fetch_one(&self.pool)
+            .await?;
         Ok(RecordedActivity {
             trades,
             transfers,
+            corrections,
             latest_at,
         })
     }

@@ -63,11 +63,44 @@ function isValidPercent(value) {
   return number !== null && number <= 100;
 }
 
-// Only a position backed by exactly one ledger source can have its quantity
-// corrected: with several sources there's no way to know which one the new
-// number belongs to (the backend refuses it too).
+// A position backed by exactly one ledger source has its quantity
+// corrected on its own row. With several sources there's no way to know
+// which one a single number belongs to: each source is corrected on its own
+// line instead (see `hasSources`).
 export function canCorrectQuantity(row) {
   return !row.isNew && row.source_count === 1;
+}
+
+// A saved position held in several sources: its row expands to one line
+// per source (exchange/wallet).
+export function hasSources(row) {
+  return !row.isNew && row.source_count > 1;
+}
+
+// The position a row or a source belongs to, as one string. Missing group
+// or BARCA is "" (the ledger stores either NULL or "").
+export function positionKey({ symbol, group_name, barca, asset_class }) {
+  return [symbol, group_name ?? "", barca ?? "", asset_class].join("|");
+}
+
+// GET /sources grouped by position: Map(positionKey → sources), biggest
+// first in each, so the line most likely to matter is on top. Equal
+// quantities keep the server's order (by name).
+export function sourcesByPosition(sources) {
+  const byKey = new Map();
+  for (const source of sources) {
+    const key = positionKey(source);
+    if (!byKey.has(key)) byKey.set(key, []);
+    byKey.get(key).push(source);
+  }
+  for (const list of byKey.values()) list.sort((a, b) => b.current_quantity - a.current_quantity);
+  return byKey;
+}
+
+// A source's share of its position's total, in %, or null when the total
+// is 0 (no share to show).
+export function sourceShare(quantity, total) {
+  return total > 0 ? (quantity / total) * 100 : null;
 }
 
 export function validateRows(allRows) {
