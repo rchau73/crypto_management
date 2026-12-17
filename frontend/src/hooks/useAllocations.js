@@ -28,6 +28,9 @@ export function useAllocations() {
   // When the backend fetched the prices (RFC 3339) and how often it does.
   const [pricesAsOf, setPricesAsOf] = useState(null);
   const [refreshIntervalSecs, setRefreshIntervalSecs] = useState(0);
+  // When the oldest B3 quote was priced (RFC 3339), or null with no B3
+  // assets. B3 quotes refresh less often than crypto (brapi's quota).
+  const [b3PricesAsOf, setB3PricesAsOf] = useState(null);
   // { brl_per_usd, quoted_at } from the Banco Central, or null.
   const [usdBrl, setUsdBrl] = useState(null);
   const [loaded, setLoaded] = useState(false);
@@ -59,6 +62,7 @@ export function useAllocations() {
           setUsdBrl(data.usd_brl ?? null);
           setPricesAsOf(data.prices_as_of ?? null);
           setRefreshIntervalSecs(data.refresh_interval_secs ?? 0);
+          setB3PricesAsOf(data.b3_prices_as_of ?? null);
         }
       } catch (err) {
         // Shown inline by StatusLine (alert() would block the page).
@@ -136,6 +140,7 @@ export function useAllocations() {
     loaded,
     pricesAsOf,
     refreshIntervalSecs,
+    b3PricesAsOf,
     usdBrl,
     importFromCsv,
     exportToCsv,

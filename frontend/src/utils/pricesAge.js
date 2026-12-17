@@ -1,6 +1,6 @@
 // How old the shared prices are, in words, and whether that is old enough
 // to warn about. Pure (takes `now`) so it can be tested without timers.
-import { formatBrt } from "./time";
+import { formatBrt, toBrt } from "./time";
 
 // The app asks the backend this often. That only reads the database: the
 // backend calls the price APIs when its prices are older than the refresh
@@ -28,4 +28,16 @@ export function describePricesAge(pricesAsOf, refreshIntervalSecs, now = Date.no
   else if (ageMs < 24 * HOUR_MS) label = `Prices from ${Math.floor(ageMs / HOUR_MS)} h ago`;
   else label = `Prices from ${formatBrt(pricesAsOf).slice(0, 16)}`;
   return { label, stale };
+}
+
+// "B3 quotes from 14:30" (same day in BRT) or "B3 quotes from 12/12 17:00".
+// No staleness warning: B3 quotes are refreshed about hourly and only
+// while B3 is open, so a Friday-evening price on Sunday is expected.
+// Returns null when there are no B3 quotes, so nothing is shown.
+export function describeB3Age(b3PricesAsOf, now = Date.now()) {
+  if (!b3PricesAsOf) return null;
+  const quoted = toBrt(b3PricesAsOf);
+  if (!quoted.isValid()) return "B3 quotes: unknown time";
+  const sameDay = quoted.format("YYYY-MM-DD") === toBrt(now).format("YYYY-MM-DD");
+  return `B3 quotes from ${quoted.format(sameDay ? "HH:mm" : "DD/MM HH:mm")}`;
 }
