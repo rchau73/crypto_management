@@ -19,6 +19,7 @@ export function AppHeader({
   search,
   pricesAsOf,
   refreshIntervalSecs,
+  b3PricesAsOf,
   accountName,
   importing,
   onImport,
@@ -55,7 +56,7 @@ export function AppHeader({
         </Stack>
         {search}
         <Stack direction="row" useFlexGap spacing={2} sx={{ alignItems: "center", flexWrap: "wrap", ml: "auto" }}>
-          <PricesAge pricesAsOf={pricesAsOf} refreshIntervalSecs={refreshIntervalSecs} />
+          <PricesAge pricesAsOf={pricesAsOf} refreshIntervalSecs={refreshIntervalSecs} b3PricesAsOf={b3PricesAsOf} />
           <ActionsBar
             accountName={accountName}
             importing={importing}

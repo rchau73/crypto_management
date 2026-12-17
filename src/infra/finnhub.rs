@@ -24,6 +24,7 @@ fn to_market_quote(quote: FinnhubQuote, symbol: &str) -> Option<MarketQuote> {
     Some(MarketQuote {
         symbol: symbol.to_string(),
         price: quote.c,
+        quoted_at: None,
     })
 }
 

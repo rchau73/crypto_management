@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { describePricesAge } from "./pricesAge";
+import { describeB3Age, describePricesAge } from "./pricesAge";
 
 const AS_OF = "2026-11-02T22:00:00+00:00";
 const at = (minutes) => new Date(AS_OF).getTime() + minutes * 60_000;
@@ -29,5 +29,32 @@ describe("describePricesAge", () => {
 
   it("treats a clock slightly behind the server as just now, not negative", () => {
     expect(describePricesAge(AS_OF, FIVE_MIN, at(-1)).label).toBe("Prices from just now");
+  });
+});
+
+describe("describeB3Age", () => {
+  // 17:00 UTC = 14:00 BRT on Tuesday 2026-12-15.
+  const NOW = new Date("2026-12-15T17:00:00Z").getTime();
+
+  it("is null without B3 quotes", () => {
+    expect(describeB3Age(null, NOW)).toBeNull();
+  });
+
+  it("gives the BRT time for a quote from today", () => {
+    expect(describeB3Age("2026-12-15T16:30:00Z", NOW)).toBe("B3 quotes from 13:30");
+  });
+
+  it("adds the date for an older quote, e.g. Friday's close on Monday", () => {
+    expect(describeB3Age("2026-12-11T20:30:00Z", NOW)).toBe("B3 quotes from 11/12 17:30");
+  });
+
+  it("uses the BRT day, not the UTC day", () => {
+    // 01:00 UTC on the 16th is still 22:00 on the 15th in BRT.
+    const lateEvening = new Date("2026-12-16T01:00:00Z").getTime();
+    expect(describeB3Age("2026-12-15T20:00:00Z", lateEvening)).toBe("B3 quotes from 17:00");
+  });
+
+  it("says so when the time is unreadable", () => {
+    expect(describeB3Age("garbage", NOW)).toBe("B3 quotes: unknown time");
   });
 });

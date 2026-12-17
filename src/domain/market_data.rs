@@ -47,6 +47,7 @@ impl FakeProvider {
             .map(|(symbol, price)| MarketQuote {
                 symbol: symbol.to_string(),
                 price: *price,
+                quoted_at: None,
             })
             .collect();
         Self {

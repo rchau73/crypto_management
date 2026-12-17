@@ -70,6 +70,9 @@ struct PricedQuotes {
     asset_notes: HashMap<String, String>,
     /// This round's USD/BRL rate, if PTAX answered.
     usd_brl: Option<FxRate>,
+    /// When the oldest B3 quote was priced: they are cached between
+    /// rounds, so they can be older than `PriceBook::priced_at`.
+    b3_quoted_at: Option<DateTime<Utc>>,
 }
 
 /// The prices of one refresh round, shared by every portfolio.
@@ -140,6 +143,7 @@ impl AllocationsService {
             usd_brl: book.quotes.usd_brl.clone(),
             prices_as_of: book.priced_at.to_rfc3339(),
             refresh_interval_secs: self.refresh_interval.as_secs(),
+            b3_prices_as_of: book.quotes.b3_quoted_at.map(|at| at.to_rfc3339()),
         })
     }
 
@@ -293,6 +297,7 @@ impl AllocationsService {
         &self,
         positions: &[WalletPosition],
     ) -> Result<PricedQuotes, AllocationsError> {
+        let round_started = Utc::now();
         let crypto_symbols = symbols_of_class(positions, AssetClass::Crypto);
         let mut quotes = if crypto_symbols.is_empty() {
             Vec::new()
@@ -322,6 +327,7 @@ impl AllocationsService {
                 &self.providers.br_equities,
             )
             .await;
+        let b3_quoted_at = oldest_quote_time(&br_quotes, round_started);
         br_quotes.extend(manual_brl_quotes(positions));
         if !br_quotes.is_empty() {
             match &usd_brl {
@@ -351,6 +357,7 @@ impl AllocationsService {
             quotes,
             asset_notes,
             usd_brl,
+            b3_quoted_at,
         })
     }
 
@@ -410,11 +417,13 @@ fn convert_brl_to_usd(brl_quotes: Vec<MarketQuote>, fx: &FxRate) -> PricedQuotes
                 "price_brl": quote.price,
                 "ptax_venda": fx.brl_per_usd,
                 "ptax_quoted_at": fx.quoted_at,
+                "quoted_at": quote.quoted_at.map(|at| at.to_rfc3339()),
             });
             asset_notes.insert(quote.symbol.clone(), note.to_string());
             MarketQuote {
                 price: quote.price / fx.brl_per_usd,
                 symbol: quote.symbol,
+                quoted_at: quote.quoted_at,
             }
         })
         .collect();
@@ -422,7 +431,14 @@ fn convert_brl_to_usd(brl_quotes: Vec<MarketQuote>, fx: &FxRate) -> PricedQuotes
         quotes,
         asset_notes,
         usd_brl: Some(fx.clone()),
+        b3_quoted_at: None,
     }
+}
+
+/// The oldest quote time among `quotes`; a quote without one counts as
+/// priced at `fallback` (this round). `None` when there are no quotes.
+fn oldest_quote_time(quotes: &[MarketQuote], fallback: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    quotes.iter().map(|q| q.quoted_at.unwrap_or(fallback)).min()
 }
 
 /// A `brl-manual` holding's quantity is its value in reais, so it is quoted
@@ -430,7 +446,11 @@ fn convert_brl_to_usd(brl_quotes: Vec<MarketQuote>, fx: &FxRate) -> PricedQuotes
 fn manual_brl_quotes(positions: &[WalletPosition]) -> Vec<MarketQuote> {
     symbols_of_class(positions, AssetClass::BrlManual)
         .into_iter()
-        .map(|symbol| MarketQuote { symbol, price: 1.0 })
+        .map(|symbol| MarketQuote {
+            symbol,
+            price: 1.0,
+            quoted_at: None,
+        })
         .collect()
 }
 
@@ -590,6 +610,54 @@ mod tests {
         let totals = repo.fetch_total_history(PORTFOLIO).await.unwrap();
         assert_eq!(totals.len(), 1, "one snapshot recorded");
         assert_eq!(totals[0].total_value, Some(210.0));
+    }
+
+    #[tokio::test]
+    async fn reports_when_the_b3_quotes_were_priced_only_if_there_are_any() {
+        let repo = test_repo().await;
+        seed(&repo, "BTC", "crypto", 1.0, 50.0).await;
+        let crypto_only = service(
+            repo.clone(),
+            providers(
+                FakeProvider::with_prices(&[("BTC", 10.0)]),
+                FakeProvider::empty(),
+            ),
+        )
+        .current_report(PORTFOLIO)
+        .await
+        .unwrap();
+        assert_eq!(crypto_only.b3_prices_as_of, None);
+
+        seed(&repo, "HGRU11", "br-equities", 10.0, 50.0).await;
+        let with_b3 = service(
+            repo,
+            providers(
+                FakeProvider::with_prices(&[("BTC", 10.0)]),
+                FakeProvider::with_prices(&[("HGRU11", 100.0)]),
+            ),
+        )
+        .current_report(PORTFOLIO)
+        .await
+        .unwrap();
+        // No market time from the provider: priced in this round.
+        assert!(with_b3.b3_prices_as_of.is_some());
+    }
+
+    #[test]
+    fn the_b3_time_is_the_oldest_quote_and_missing_times_count_as_now() {
+        let now: DateTime<Utc> = "2026-12-15T15:00:00Z".parse().unwrap();
+        let older: DateTime<Utc> = "2026-12-15T13:00:00Z".parse().unwrap();
+        let quote = |quoted_at| MarketQuote {
+            symbol: "AAAA11".into(),
+            price: 1.0,
+            quoted_at,
+        };
+        assert_eq!(oldest_quote_time(&[], now), None);
+        assert_eq!(
+            oldest_quote_time(&[quote(None), quote(Some(older))], now),
+            Some(older)
+        );
+        assert_eq!(oldest_quote_time(&[quote(None)], now), Some(now));
     }
 
     #[tokio::test]
@@ -790,6 +858,7 @@ mod tests {
             vec![MarketQuote {
                 symbol: "XPML11".into(),
                 price: 101.35,
+                quoted_at: None,
             }],
             &fx,
         );

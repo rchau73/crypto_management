@@ -83,6 +83,7 @@ fn to_market_quotes(response: QuotesResponse) -> Vec<MarketQuote> {
             Some(MarketQuote {
                 symbol,
                 price: best.1,
+                quoted_at: None,
             })
         })
         .collect();
@@ -171,6 +172,7 @@ mod tests {
         MarketQuote {
             symbol: symbol.into(),
             price,
+            quoted_at: None,
         }
     }
 

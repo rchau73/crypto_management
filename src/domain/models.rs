@@ -2,6 +2,7 @@
 //! here — just the shapes of things, plus tiny parse/format helpers for the
 //! enums.
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 use std::collections::HashMap;
@@ -18,6 +19,9 @@ use std::collections::HashMap;
 pub struct MarketQuote {
     pub symbol: String,
     pub price: f64,
+    /// When the market priced it, if the provider says (brapi does). A
+    /// cached quote keeps it, so the UI can show how old the price is.
+    pub quoted_at: Option<DateTime<Utc>>,
 }
 
 /// How many reais one US dollar costs, per the Banco Central's PTAX
@@ -365,6 +369,10 @@ pub struct PricedReport {
     pub prices_as_of: String,
     /// How often prices are refreshed, so the UI can tell when they're old.
     pub refresh_interval_secs: u64,
+    /// When the oldest B3 (brapi) quote was priced (RFC 3339, UTC). B3
+    /// quotes refresh less often than crypto and only while B3 is open, to
+    /// stay within the brapi plan. `None` when no B3 asset is priced.
+    pub b3_prices_as_of: Option<String>,
 }
 
 // ---------------------------------------------------------------------------

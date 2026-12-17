@@ -33,6 +33,11 @@ pub struct AppConfig {
     pub coinmarketcap_api_key: String,
     /// Optional: only needed once a br-equities asset is tracked.
     pub brapi_api_key: String,
+    /// How long a B3 quote is reused before brapi is asked again
+    /// (`BRAPI_REFRESH_MINUTES`, default 60), and only while B3 is open.
+    /// brapi's free plan has 1,000 requests a month, one per symbol, so
+    /// 60 minutes fits about 5 symbols with the app open all trading day.
+    pub brapi_refresh: Duration,
     /// Optional: only needed once a us-indices asset is tracked.
     pub finnhub_api_key: String,
     /// CSV used to seed an empty portfolio on first start.
@@ -57,10 +62,11 @@ fn cookie_prefix(raw: &str) -> anyhow::Result<String> {
     Ok(raw.to_string())
 }
 
-fn price_refresh(raw: &str) -> anyhow::Result<Duration> {
+/// A whole number of minutes, at least 1, read from the variable `name`.
+fn minutes(name: &str, raw: &str) -> anyhow::Result<Duration> {
     match raw.trim().parse::<u64>() {
         Ok(minutes) if minutes >= 1 => Ok(Duration::from_secs(minutes * 60)),
-        _ => bail!("PRICE_REFRESH_MINUTES must be a whole number of minutes, at least 1: {raw:?}"),
+        _ => bail!("{name} must be a whole number of minutes, at least 1: {raw:?}"),
     }
 }
 
@@ -97,9 +103,16 @@ impl AppConfig {
             cookie_secure: optional("COOKIE_SECURE", "false") == "true",
             cookie_prefix: cookie_prefix(&optional("COOKIE_PREFIX", "cm"))?,
             current_market: optional("CURRENT_MARKET", "BullMarket"),
-            price_refresh: price_refresh(&optional("PRICE_REFRESH_MINUTES", "5"))?,
+            price_refresh: minutes(
+                "PRICE_REFRESH_MINUTES",
+                &optional("PRICE_REFRESH_MINUTES", "5"),
+            )?,
             coinmarketcap_api_key: required("API_KEY", "your CoinMarketCap API key")?,
             brapi_api_key: optional("BRAPI_API_KEY", ""),
+            brapi_refresh: minutes(
+                "BRAPI_REFRESH_MINUTES",
+                &optional("BRAPI_REFRESH_MINUTES", "60"),
+            )?,
             finnhub_api_key: optional("FINNHUB_API_KEY", ""),
             wallet_seed_path: optional("WALLET_ALLOCATIONS_PATH", "wallet_allocations.csv"),
             admin_seed,
@@ -122,6 +135,7 @@ impl AppConfig {
             price_refresh: Duration::ZERO,
             coinmarketcap_api_key: String::new(),
             brapi_api_key: String::new(),
+            brapi_refresh: Duration::from_secs(3600),
             finnhub_api_key: String::new(),
             wallet_seed_path: String::new(),
             admin_seed: None,
@@ -140,12 +154,14 @@ mod tests {
     }
 
     #[test]
-    fn price_refresh_is_whole_minutes_of_at_least_one() {
-        assert_eq!(price_refresh("5").unwrap(), Duration::from_secs(300));
-        assert_eq!(price_refresh(" 30 ").unwrap(), Duration::from_secs(1800));
+    fn refresh_intervals_are_whole_minutes_of_at_least_one() {
+        assert_eq!(minutes("X", "5").unwrap(), Duration::from_secs(300));
+        assert_eq!(minutes("X", " 60 ").unwrap(), Duration::from_secs(3600));
         for bad in ["0", "-1", "0.5", "ten", ""] {
-            assert!(price_refresh(bad).is_err(), "{bad:?} should be rejected");
+            assert!(minutes("X", bad).is_err(), "{bad:?} should be rejected");
         }
+        let error = minutes("BRAPI_REFRESH_MINUTES", "0").unwrap_err();
+        assert!(error.to_string().contains("BRAPI_REFRESH_MINUTES"));
     }
 
     #[test]

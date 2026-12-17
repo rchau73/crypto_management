@@ -10,6 +10,7 @@ use crypto_management::infra::bcb_ptax::BcbPtaxProvider;
 use crypto_management::infra::brapi::BrapiProvider;
 use crypto_management::infra::coinmarketcap::CoinMarketCapProvider;
 use crypto_management::infra::finnhub::FinnhubProvider;
+use crypto_management::infra::quote_cache::{CachedEquityProvider, b3_may_publish};
 use crypto_management::infra::sqlite::{self, SqliteRepo};
 use crypto_management::usecases::allocations_service::MarketProviders;
 use std::sync::Arc;
@@ -38,7 +39,14 @@ async fn main() -> anyhow::Result<()> {
         crypto: Arc::new(CoinMarketCapProvider::new(
             config.coinmarketcap_api_key.clone(),
         )),
-        br_equities: Arc::new(BrapiProvider::new(config.brapi_api_key.clone())),
+        // brapi's monthly quota is small: reuse each B3 quote for
+        // BRAPI_REFRESH_MINUTES, and not at all while B3 is closed.
+        br_equities: Arc::new(CachedEquityProvider::new(
+            Arc::new(BrapiProvider::new(config.brapi_api_key.clone())),
+            "brapi",
+            config.brapi_refresh,
+            b3_may_publish,
+        )),
         us_indices: Arc::new(FinnhubProvider::new(config.finnhub_api_key.clone())),
         usd_brl: Arc::new(BcbPtaxProvider::new()),
     };
@@ -54,6 +62,7 @@ async fn main() -> anyhow::Result<()> {
         addr = %config.bind_addr,
         cookie_prefix = %config.cookie_prefix,
         price_refresh_secs = config.price_refresh.as_secs(),
+        brapi_refresh_secs = config.brapi_refresh.as_secs(),
         "Listening"
     );
     axum::serve(listener, app)

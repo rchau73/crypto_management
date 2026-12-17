@@ -49,6 +49,7 @@ function Dashboard({ user, portfolio, onLogout }) {
     importError,
     pricesAsOf,
     refreshIntervalSecs,
+    b3PricesAsOf,
     usdBrl,
     importFromCsv,
     exportToCsv,
@@ -96,6 +97,7 @@ function Dashboard({ user, portfolio, onLogout }) {
         search={<GlobalSearch pages={pages} allocations={allocations} onGo={go} />}
         pricesAsOf={pricesAsOf}
         refreshIntervalSecs={refreshIntervalSecs}
+        b3PricesAsOf={b3PricesAsOf}
         accountName={portfolio.name}
         importing={importing}
         onImport={importFromCsv}

@@ -172,6 +172,7 @@ mod tests {
         MarketQuote {
             symbol: symbol.to_string(),
             price,
+            quoted_at: None,
         }
     }
 
