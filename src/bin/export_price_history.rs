@@ -66,6 +66,7 @@ struct Args {
     timeframe: String,
     lookback: Lookback,
     output: Option<String>,
+    fresh: bool,
 }
 
 fn print_help() {
@@ -80,6 +81,7 @@ Options:\n  \
 --weeks <N>       Lookback window in weeks, e.g. 4 = last 4 weeks.\n                    Mutually exclusive with --months and --days.\n  \
 --days <N>        Lookback window in days, e.g. 7 = last 7 days.\n                    Mutually exclusive with --months and --weeks.\n  \
 --output <PATH>   Output CSV path (default: exports/<PAIR>_<interval>_<window>.csv,\n                    e.g. exports/BTCUSDT_1d_24mo.csv or exports/BTCUSDT_1d_7d.csv)\n  \
+--fresh           Start over, discarding <output>.partial from an earlier run.\n                    Without it, an interrupted export resumes where it stopped\n                    when you rerun the same command.\n  \
 -h, --help        Show this help\n\n\
 Examples:\n  \
 cargo run --bin export_price_history -- --symbol BTC --timeframe 1d --months 24\n  \
@@ -99,6 +101,7 @@ fn parse_args() -> Result<Args, String> {
     let mut weeks: Option<u32> = None;
     let mut days: Option<u32> = None;
     let mut output: Option<String> = None;
+    let mut fresh = false;
 
     let raw: Vec<String> = env::args().skip(1).collect();
     let mut i = 0;
@@ -107,6 +110,11 @@ fn parse_args() -> Result<Args, String> {
         if arg == "-h" || arg == "--help" {
             print_help();
             process::exit(0);
+        }
+        if arg == "--fresh" {
+            fresh = true;
+            i += 1;
+            continue;
         }
 
         let (key, inline_val) = match arg.split_once('=') {
@@ -177,6 +185,7 @@ fn parse_args() -> Result<Args, String> {
         timeframe,
         lookback,
         output,
+        fresh,
     })
 }
 
@@ -538,6 +547,8 @@ struct CsvSink {
     last_ms: Option<i64>,
 }
 
+const CSV_HEADER: [&str; 6] = ["timestamp", "open", "high", "low", "close", "volume"];
+
 impl CsvSink {
     fn create(path: &str) -> Result<Self, Box<dyn Error>> {
         if let Some(parent) = std::path::Path::new(path).parent() {
@@ -546,11 +557,56 @@ impl CsvSink {
             }
         }
         let mut wtr = Writer::from_path(path)?;
-        wtr.write_record(["timestamp", "open", "high", "low", "close", "volume"])?;
+        wtr.write_record(CSV_HEADER)?;
+        wtr.flush()?;
         Ok(CsvSink {
             wtr,
             written: 0,
             last_ms: None,
+        })
+    }
+
+    /// Reopen a partial CSV from an interrupted run to append to it. A last
+    /// line cut off mid-write (crash, kill, power loss) is dropped first, so
+    /// the file only ever holds whole candles.
+    fn reopen(path: &str) -> Result<Self, Box<dyn Error>> {
+        let text = fs::read_to_string(path)?;
+        let mut keep = 0usize; // bytes of whole, valid lines
+        let mut written = 0usize;
+        let mut last_ms = None;
+        for (i, line) in text.split_inclusive('\n').enumerate() {
+            if !line.ends_with('\n') {
+                break; // cut off mid-write
+            }
+            let fields: Vec<&str> = line.trim_end().split(',').collect();
+            if i == 0 {
+                if fields != CSV_HEADER {
+                    return Err(format!("{path} doesn't start with the expected CSV header").into());
+                }
+            } else {
+                let ts = DateTime::parse_from_rfc3339(fields[0]).ok();
+                match ts {
+                    Some(ts) if fields.len() == 6 => {
+                        last_ms = Some(ts.timestamp_millis());
+                        written += 1;
+                    }
+                    _ => break, // a damaged line can only be the last one written
+                }
+            }
+            keep += line.len();
+        }
+        if keep == 0 {
+            // Not even a whole header line: nothing worth keeping.
+            return Self::create(path);
+        }
+        let file = fs::OpenOptions::new().write(true).open(path)?;
+        file.set_len(keep as u64)?;
+        drop(file);
+        let file = fs::OpenOptions::new().append(true).open(path)?;
+        Ok(CsvSink {
+            wtr: Writer::from_writer(file),
+            written,
+            last_ms,
         })
     }
 
@@ -571,6 +627,61 @@ impl CsvSink {
         self.last_ms = Some(c.open_ms);
         Ok(())
     }
+}
+
+/// What a `.partial` file holds, saved next to it as `<output>.partial.json`,
+/// so a rerun only resumes into a file from the same export.
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct PartialMeta {
+    pair: String,
+    interval: String,
+    start_ms: i64,
+}
+
+/// Open the partial file for this export: resume one left by an earlier run of
+/// the same export, or start a new one. Returns the sink and the export's
+/// start time (the original one when resuming).
+fn open_partial(
+    partial: &str,
+    meta_path: &str,
+    wanted: &PartialMeta,
+    fresh: bool,
+) -> Result<(CsvSink, i64), Box<dyn Error>> {
+    let exists = std::path::Path::new(partial).exists();
+    if exists && !fresh {
+        let meta: PartialMeta = match fs::read_to_string(meta_path) {
+            Ok(text) => serde_json::from_str(&text).map_err(|e| {
+                format!("Can't read {meta_path} ({e}). Rerun with --fresh to start over.")
+            })?,
+            Err(_) => {
+                return Err(format!(
+                    "Found {partial} from an earlier run, but not {meta_path}, so it's unclear \
+                     what it holds. Rerun with --fresh to start over."
+                )
+                .into());
+            }
+        };
+        if meta.pair != wanted.pair || meta.interval != wanted.interval {
+            return Err(format!(
+                "{partial} holds a {} {} export, but this run asks for {} {}. \
+                 Use a different --output, or --fresh to discard it.",
+                meta.pair, meta.interval, wanted.pair, wanted.interval
+            )
+            .into());
+        }
+        return Ok((CsvSink::reopen(partial)?, meta.start_ms));
+    }
+
+    let sink = CsvSink::create(partial)?;
+    fs::write(meta_path, serde_json::to_string(wanted)?)?;
+    Ok((sink, wanted.start_ms))
+}
+
+fn fmt_ms(ms: i64) -> String {
+    Utc.timestamp_millis_opt(ms)
+        .single()
+        .map(|t| t.to_rfc3339())
+        .unwrap_or_default()
 }
 
 fn run(args: Args) -> Result<(), Box<dyn Error>> {
@@ -615,8 +726,36 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
         )
     });
 
+    // Write to a .partial file and rename it at the end, so a failed run never
+    // leaves something that looks like a complete export. Rerunning the same
+    // export resumes after the last candle saved there.
+    let partial = format!("{output}.partial");
+    let meta_path = format!("{partial}.json");
+    let wanted = PartialMeta {
+        pair: pair.clone(),
+        interval: interval.label(),
+        start_ms: start.timestamp_millis(),
+    };
+    let (mut sink, start_ms) = open_partial(&partial, &meta_path, &wanted, args.fresh)?;
+
+    // Fetch from the candle after the last one saved. With grouped seconds,
+    // saved buckets are complete and the next one starts a bucket later.
+    let fetch_from = match (sink.last_ms, &interval) {
+        (Some(last), Interval::Seconds(n)) => last + *n as i64 * 1000,
+        (Some(last), Interval::Native(_)) => last + 1,
+        (None, _) => start_ms,
+    };
+    if let Some(last) = sink.last_ms {
+        println!(
+            "Resuming {partial}: {} candles already saved (from {} to {}).",
+            sink.written,
+            fmt_ms(start_ms),
+            fmt_ms(last)
+        );
+    }
+
     if let Interval::Seconds(n) = interval {
-        let secs = (end - start).num_seconds().max(0) + 1;
+        let secs = ((end.timestamp_millis() - fetch_from) / 1000).max(0) + 1;
         let pages = (secs + PAGE_LIMIT as i64 - 1) / PAGE_LIMIT as i64;
         println!(
             "{}s candles are built from 1s candles: ~{} seconds = ~{} API pages.",
@@ -628,7 +767,7 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
         "Fetching {} candles for {} from {} to {}...",
         interval.label(),
         pair,
-        start.to_rfc3339(),
+        fmt_ms(fetch_from),
         end.to_rfc3339()
     );
 
@@ -637,51 +776,51 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
         .timeout(Duration::from_secs(30))
         .build()?;
 
-    // Write to a .partial file and rename it at the end, so a failed run never
-    // leaves something that looks like a complete export.
-    let partial = format!("{output}.partial");
-    let mut sink = CsvSink::create(&partial)?;
     let mut grouper = match interval {
         Interval::Seconds(n) => Some(SecondsGrouper::new(n)),
         Interval::Native(_) => None,
     };
 
-    let fetched = fetch_klines(
-        &client,
-        &pair,
-        &interval.binance_interval(),
-        start.timestamp_millis(),
-        end.timestamp_millis(),
-        &mut |page| {
-            for row in page {
-                let candle = Candle::from_kline(row)?;
-                match grouper.as_mut() {
-                    Some(g) => {
-                        if let Some(done) = g.push(candle)? {
-                            sink.write(&done)?;
+    let fetched = if fetch_from <= end.timestamp_millis() {
+        fetch_klines(
+            &client,
+            &pair,
+            &interval.binance_interval(),
+            fetch_from,
+            end.timestamp_millis(),
+            &mut |page| {
+                for row in page {
+                    let candle = Candle::from_kline(row)?;
+                    match grouper.as_mut() {
+                        Some(g) => {
+                            if let Some(done) = g.push(candle)? {
+                                sink.write(&done)?;
+                            }
                         }
+                        None => sink.write(&candle)?,
                     }
-                    None => sink.write(&candle)?,
                 }
-            }
-            Ok(())
-        },
-    );
+                // Put each page on disk, so a crash loses at most one page.
+                sink.wtr.flush()?;
+                Ok(())
+            },
+        )
+    } else {
+        Ok(())
+    };
 
     if let Err(e) = fetched {
         sink.wtr.flush()?;
-        if sink.written == 0 {
-            fs::remove_file(&partial).ok();
-            return Err(e);
-        }
-        let last = sink
-            .last_ms
-            .and_then(|ms| Utc.timestamp_millis_opt(ms).single())
-            .map(|t| t.to_rfc3339())
-            .unwrap_or_default();
+        let saved = match sink.last_ms {
+            Some(last) => format!(
+                "{} candles are saved in {partial} (up to {}).",
+                sink.written,
+                fmt_ms(last)
+            ),
+            None => "No candles were saved yet.".to_string(),
+        };
         return Err(format!(
-            "{e}\nStopped after {} candles (last one {last}). They are kept in {partial}.",
-            sink.written
+            "{e}\n{saved}\nRerun the same command to resume from there (or add --fresh to start over)."
         )
         .into());
     }
@@ -692,6 +831,7 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
     sink.wtr.flush()?;
     let written = sink.written;
     drop(sink);
+    fs::remove_file(&meta_path).ok();
 
     if written == 0 {
         fs::remove_file(&partial).ok();
@@ -825,6 +965,100 @@ mod tests {
         // The first 1s candle lands at 75s: its bucket still starts at 60s.
         let rows = vec![k(75_000, "1", "1", "1", "1", "1")];
         assert_eq!(group_seconds(&rows, 30)[0].open_ms, 60_000);
+    }
+
+    /// A fresh scratch directory for one test.
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "export_price_history_test_{name}_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn meta(pair: &str, interval: &str) -> PartialMeta {
+        PartialMeta {
+            pair: pair.into(),
+            interval: interval.into(),
+            start_ms: 0,
+        }
+    }
+
+    #[test]
+    fn resume_drops_a_line_cut_off_mid_write_and_appends_after_it() {
+        let dir = scratch("cut");
+        let partial = dir.join("x.csv.partial").to_string_lossy().to_string();
+        let meta_path = format!("{partial}.json");
+        fs::write(
+            &partial,
+            "timestamp,open,high,low,close,volume\n\
+             1970-01-01T00:00:00+00:00,1,1,1,1,1.00000000\n\
+             1970-01-01T00:00:30+00:00,2,2,2,2,2.00000000\n\
+             1970-01-01T00:01:00+00:00,3,3",
+        )
+        .unwrap();
+        fs::write(
+            &meta_path,
+            serde_json::to_string(&meta("BTCUSDT", "30s")).unwrap(),
+        )
+        .unwrap();
+
+        let (mut sink, start) =
+            open_partial(&partial, &meta_path, &meta("BTCUSDT", "30s"), false).unwrap();
+        assert_eq!((sink.written, sink.last_ms, start), (2, Some(30_000), 0));
+        sink.write(&c(60_000, "3", "3", "3", "3", "3.00000000"))
+            .unwrap();
+        sink.wtr.flush().unwrap();
+
+        let text = fs::read_to_string(&partial).unwrap();
+        assert_eq!(text.lines().count(), 4);
+        assert!(text.ends_with("1970-01-01T00:01:00+00:00,3,3,3,3,3.00000000\n"));
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn resume_refuses_a_partial_from_another_export() {
+        let dir = scratch("other");
+        let partial = dir.join("x.csv.partial").to_string_lossy().to_string();
+        let meta_path = format!("{partial}.json");
+        fs::write(&partial, "timestamp,open,high,low,close,volume\n").unwrap();
+        fs::write(
+            &meta_path,
+            serde_json::to_string(&meta("ETHUSDT", "30s")).unwrap(),
+        )
+        .unwrap();
+
+        let err = open_partial(&partial, &meta_path, &meta("BTCUSDT", "30s"), false)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("ETHUSDT 30s"), "{err}");
+
+        // --fresh discards it and starts a new one.
+        let (sink, _) = open_partial(&partial, &meta_path, &meta("BTCUSDT", "30s"), true).unwrap();
+        assert_eq!(sink.written, 0);
+        assert!(fs::read_to_string(&meta_path).unwrap().contains("BTCUSDT"));
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn resume_refuses_a_partial_without_its_sidecar() {
+        let dir = scratch("nometa");
+        let partial = dir.join("x.csv.partial").to_string_lossy().to_string();
+        fs::write(&partial, "timestamp,open,high,low,close,volume\n").unwrap();
+        let err = open_partial(
+            &partial,
+            &format!("{partial}.json"),
+            &meta("BTCUSDT", "30s"),
+            false,
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(err.contains("--fresh"), "{err}");
+        fs::remove_dir_all(dir).ok();
     }
 
     #[test]
