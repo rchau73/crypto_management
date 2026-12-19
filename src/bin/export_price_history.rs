@@ -33,6 +33,12 @@ const DEFAULT_TIMEFRAME: &str = "1d";
 const DEFAULT_MONTHS: u32 = 24;
 const PAGE_LIMIT: u32 = 1000;
 const KNOWN_QUOTES: [&str; 6] = ["USDT", "USDC", "BUSD", "USD", "BTC", "ETH"];
+/// Attempts per page before giving up (the first try plus retries).
+const MAX_ATTEMPTS: u32 = 8;
+/// Longest single wait between retries, including a server's Retry-After.
+const MAX_RETRY_WAIT_SECS: u64 = 120;
+/// Print a progress line every this many pages.
+const PROGRESS_EVERY_PAGES: u32 = 200;
 
 /// The lookback window, expressed in exactly one unit. `--months`, `--weeks`
 /// and `--days` are mutually exclusive; when none is given it defaults to
@@ -60,6 +66,7 @@ struct Args {
     timeframe: String,
     lookback: Lookback,
     output: Option<String>,
+    fresh: bool,
 }
 
 fn print_help() {
@@ -74,6 +81,7 @@ Options:\n  \
 --weeks <N>       Lookback window in weeks, e.g. 4 = last 4 weeks.\n                    Mutually exclusive with --months and --days.\n  \
 --days <N>        Lookback window in days, e.g. 7 = last 7 days.\n                    Mutually exclusive with --months and --weeks.\n  \
 --output <PATH>   Output CSV path (default: exports/<PAIR>_<interval>_<window>.csv,\n                    e.g. exports/BTCUSDT_1d_24mo.csv or exports/BTCUSDT_1d_7d.csv)\n  \
+--fresh           Start over, discarding <output>.partial from an earlier run.\n                    Without it, an interrupted export resumes where it stopped\n                    when you rerun the same command.\n  \
 -h, --help        Show this help\n\n\
 Examples:\n  \
 cargo run --bin export_price_history -- --symbol BTC --timeframe 1d --months 24\n  \
@@ -93,6 +101,7 @@ fn parse_args() -> Result<Args, String> {
     let mut weeks: Option<u32> = None;
     let mut days: Option<u32> = None;
     let mut output: Option<String> = None;
+    let mut fresh = false;
 
     let raw: Vec<String> = env::args().skip(1).collect();
     let mut i = 0;
@@ -101,6 +110,11 @@ fn parse_args() -> Result<Args, String> {
         if arg == "-h" || arg == "--help" {
             print_help();
             process::exit(0);
+        }
+        if arg == "--fresh" {
+            fresh = true;
+            i += 1;
+            continue;
         }
 
         let (key, inline_val) = match arg.split_once('=') {
@@ -171,6 +185,7 @@ fn parse_args() -> Result<Args, String> {
         timeframe,
         lookback,
         output,
+        fresh,
     })
 }
 
@@ -256,42 +271,116 @@ fn resolve_pair(symbol: &str, quote: &str) -> String {
     }
 }
 
-fn fetch_klines(
+/// How long to wait before retrying a failed page, or `None` if the error is
+/// not worth retrying. Server errors (5xx), rate limiting (429) and Binance's
+/// temporary ban (418) are retried; other client errors (bad symbol, bad
+/// interval) are not. Honours `Retry-After` when Binance sends one; otherwise
+/// backs off 2, 4, 8, 16, 32, 64, 120 seconds.
+fn retry_wait(status: u16, retry_after: Option<u64>, attempt: u32) -> Option<u64> {
+    let retryable = status >= 500 || status == 429 || status == 418;
+    if !retryable {
+        return None;
+    }
+    Some(retry_after.unwrap_or_else(|| backoff(attempt)))
+}
+
+/// Exponential backoff for retry `attempt` (1-based): 2, 4, 8 ... capped at
+/// `MAX_RETRY_WAIT_SECS`.
+fn backoff(attempt: u32) -> u64 {
+    2u64.saturating_pow(attempt).min(MAX_RETRY_WAIT_SECS)
+}
+
+/// Fetch one page of klines, retrying transient failures.
+fn get_page(
     client: &Client,
     pair: &str,
     interval: &str,
     start_ms: i64,
     end_ms: i64,
 ) -> Result<Vec<Value>, Box<dyn Error>> {
-    let mut all_rows: Vec<Value> = Vec::new();
-    let mut cursor = start_ms;
-
+    let mut attempt = 1;
     loop {
-        let resp = client
+        let result = client
             .get(BINANCE_KLINES_URL)
             .query(&[
                 ("symbol", pair.to_string()),
                 ("interval", interval.to_string()),
-                ("startTime", cursor.to_string()),
+                ("startTime", start_ms.to_string()),
                 ("endTime", end_ms.to_string()),
                 ("limit", PAGE_LIMIT.to_string()),
             ])
-            .send()?;
+            .send();
 
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().unwrap_or_default();
-            return Err(format!(
-                "Binance API error ({}) for {} — check the symbol/quote pair. Body: {}",
-                status, pair, body
-            )
-            .into());
+        let (problem, wait) = match result {
+            Ok(resp) if resp.status().is_success() => match resp.json::<Vec<Value>>() {
+                Ok(page) => return Ok(page),
+                // A cut-off body is a network hiccup, not bad data.
+                Err(e) => (format!("unreadable response ({e})"), backoff(attempt)),
+            },
+            Ok(resp) => {
+                let status = resp.status();
+                let retry_after = resp
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.trim().parse::<u64>().ok());
+                let body = resp.text().unwrap_or_default();
+                let body: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
+                let body: String = body.chars().take(200).collect();
+                let Some(wait) = retry_wait(status.as_u16(), retry_after, attempt) else {
+                    return Err(format!(
+                        "Binance rejected the request ({status}) for {pair} \
+                         - check the symbol/quote pair and timeframe. Body: {body}"
+                    )
+                    .into());
+                };
+                if wait > MAX_RETRY_WAIT_SECS {
+                    return Err(format!(
+                        "Binance error {status} and it asked to wait {wait}s, longer than \
+                         {MAX_RETRY_WAIT_SECS}s; try again later. Body: {body}"
+                    )
+                    .into());
+                }
+                (format!("Binance error {status}: {body}"), wait)
+            }
+            Err(e) => (format!("network error: {e}"), backoff(attempt)),
+        };
+
+        if attempt >= MAX_ATTEMPTS {
+            return Err(format!("{problem} (gave up after {MAX_ATTEMPTS} attempts)").into());
         }
+        eprintln!(
+            "  {problem}; retrying in {wait}s (attempt {}/{MAX_ATTEMPTS})",
+            attempt + 1
+        );
+        sleep(Duration::from_secs(wait));
+        attempt += 1;
+    }
+}
 
-        let page: Vec<Value> = resp.json()?;
+/// Receives each page of raw klines as it arrives.
+type PageHandler<'a> = dyn FnMut(&[Value]) -> Result<(), Box<dyn Error>> + 'a;
+
+/// Page through klines from `start_ms` to `end_ms`, handing each page to
+/// `on_page` as it arrives so nothing has to be held in memory. Prints a
+/// progress line every `PROGRESS_EVERY_PAGES` pages.
+fn fetch_klines(
+    client: &Client,
+    pair: &str,
+    interval: &str,
+    start_ms: i64,
+    end_ms: i64,
+    on_page: &mut PageHandler,
+) -> Result<(), Box<dyn Error>> {
+    let mut cursor = start_ms;
+    let mut pages: u32 = 0;
+
+    loop {
+        let page = get_page(client, pair, interval, cursor, end_ms)?;
         if page.is_empty() {
             break;
         }
+        pages += 1;
 
         let page_len = page.len();
         let last_open_time = page
@@ -300,7 +389,17 @@ fn fetch_klines(
             .and_then(|v| v.as_i64())
             .unwrap_or(cursor);
 
-        all_rows.extend(page);
+        on_page(&page)?;
+
+        if pages % PROGRESS_EVERY_PAGES == 0 {
+            let done = (last_open_time - start_ms) as f64 / (end_ms - start_ms).max(1) as f64;
+            let at = Utc
+                .timestamp_millis_opt(last_open_time)
+                .single()
+                .map(|t| t.to_rfc3339())
+                .unwrap_or_default();
+            println!("  {pages} pages, up to {at} ({:.1}%)", done * 100.0);
+        }
 
         if page_len < PAGE_LIMIT as usize || last_open_time >= end_ms {
             break;
@@ -311,7 +410,38 @@ fn fetch_klines(
         sleep(Duration::from_millis(250));
     }
 
-    Ok(all_rows)
+    Ok(())
+}
+
+/// One candle as written to the CSV. Prices and volume keep Binance's strings.
+#[derive(Debug, Clone, PartialEq)]
+struct Candle {
+    open_ms: i64,
+    open: String,
+    high: String,
+    low: String,
+    close: String,
+    volume: String,
+}
+
+impl Candle {
+    fn from_kline(row: &Value) -> Result<Self, Box<dyn Error>> {
+        let malformed = || format!("Malformed kline row: {row}");
+        let text = |i: usize| -> Result<String, String> {
+            row.get(i)
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .ok_or_else(malformed)
+        };
+        Ok(Candle {
+            open_ms: row.get(0).and_then(|v| v.as_i64()).ok_or_else(malformed)?,
+            open: text(1)?,
+            high: text(2)?,
+            low: text(3)?,
+            close: text(4)?,
+            volume: text(5)?,
+        })
+    }
 }
 
 /// Parse a Binance decimal string ("123.45600000") into an integer scaled by
@@ -340,111 +470,218 @@ fn format_scaled(v: i128) -> String {
     format!("{}.{:08}", v / 100_000_000, v % 100_000_000)
 }
 
-/// Group 1s klines into `bucket_secs`-second candles. Each bucket starts on a
-/// multiple of `bucket_secs` (UTC): open = first open, high = max high,
-/// low = min low, close = last close, volume = sum of volumes. Price strings
-/// are kept verbatim. Rows must be sorted by open time, as Binance returns them.
-/// Output rows use the same shape as raw klines (open time, O, H, L, C, V).
-fn group_seconds(rows: &[Value], bucket_secs: u32) -> Result<Vec<Value>, Box<dyn Error>> {
-    let bucket_ms = bucket_secs as i64 * 1000;
-    let mut out: Vec<Value> = Vec::new();
-    // (bucket_start, open, high, low, close, volume_scaled)
-    let mut cur: Option<(i64, String, String, String, String, i128)> = None;
-
-    let field = |row: &Value, i: usize| -> Result<String, Box<dyn Error>> {
-        row.get(i)
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
-            .ok_or_else(|| format!("Malformed kline row: {row}").into())
-    };
-    let price = |s: &str| -> Result<f64, Box<dyn Error>> {
-        s.parse::<f64>()
-            .map_err(|_| format!("Invalid price '{s}'").into())
-    };
-    let flush = |out: &mut Vec<Value>, c: (i64, String, String, String, String, i128)| {
-        out.push(serde_json::json!([
-            c.0,
-            c.1,
-            c.2,
-            c.3,
-            c.4,
-            format_scaled(c.5)
-        ]));
-    };
-
-    for row in rows {
-        let t = row
-            .get(0)
-            .and_then(|v| v.as_i64())
-            .ok_or_else(|| format!("Malformed kline row: {row}"))?;
-        let bucket = t.div_euclid(bucket_ms) * bucket_ms;
-        let (o, h, l, c) = (
-            field(row, 1)?,
-            field(row, 2)?,
-            field(row, 3)?,
-            field(row, 4)?,
-        );
-        let v = parse_scaled(&field(row, 5)?)?;
-
-        match cur.as_mut() {
-            Some(b) if b.0 == bucket => {
-                if price(&h)? > price(&b.2)? {
-                    b.2 = h;
-                }
-                if price(&l)? < price(&b.3)? {
-                    b.3 = l;
-                }
-                b.4 = c;
-                b.5 += v;
-            }
-            _ => {
-                if let Some(done) = cur.take() {
-                    flush(&mut out, done);
-                }
-                cur = Some((bucket, o, h, l, c, v));
-            }
-        }
-    }
-    if let Some(done) = cur {
-        flush(&mut out, done);
-    }
-    Ok(out)
+/// Groups 1s candles into `bucket_secs`-second candles as they stream in.
+/// Each bucket starts on a multiple of `bucket_secs` (UTC): open = first open,
+/// high = max high, low = min low, close = last close, volume = exact sum.
+/// Price strings are kept verbatim. Input must be sorted by open time, as
+/// Binance returns it; a gap in the input just means fewer 1s candles in a
+/// bucket (or no bucket), never an invented candle.
+struct SecondsGrouper {
+    bucket_ms: i64,
+    cur: Option<Bucket>,
 }
 
-fn write_csv(rows: &[Value], path: &str) -> Result<(), Box<dyn Error>> {
-    if let Some(parent) = std::path::Path::new(path).parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
+struct Bucket {
+    candle: Candle,
+    high: f64,
+    low: f64,
+    volume: i128,
+}
+
+impl SecondsGrouper {
+    fn new(bucket_secs: u32) -> Self {
+        SecondsGrouper {
+            bucket_ms: bucket_secs as i64 * 1000,
+            cur: None,
         }
     }
 
-    let mut wtr = Writer::from_path(path)?;
-    wtr.write_record(["timestamp", "open", "high", "low", "close", "volume"])?;
+    /// Add the next 1s candle. Returns the previous bucket once it is complete.
+    fn push(&mut self, c: Candle) -> Result<Option<Candle>, Box<dyn Error>> {
+        let price = |s: &str| -> Result<f64, String> {
+            s.parse::<f64>().map_err(|_| format!("Invalid price '{s}'"))
+        };
+        let bucket = c.open_ms.div_euclid(self.bucket_ms) * self.bucket_ms;
+        let (high, low, volume) = (price(&c.high)?, price(&c.low)?, parse_scaled(&c.volume)?);
 
-    for row in rows {
-        let open_time_ms = row.get(0).and_then(|v| v.as_i64()).unwrap_or(0);
-        let ts: DateTime<Utc> = Utc
-            .timestamp_millis_opt(open_time_ms)
-            .single()
-            .ok_or("Encountered an invalid candle timestamp")?;
-        let open = row.get(1).and_then(|v| v.as_str()).unwrap_or("0");
-        let high = row.get(2).and_then(|v| v.as_str()).unwrap_or("0");
-        let low = row.get(3).and_then(|v| v.as_str()).unwrap_or("0");
-        let close = row.get(4).and_then(|v| v.as_str()).unwrap_or("0");
-        let volume = row.get(5).and_then(|v| v.as_str()).unwrap_or("0");
+        if let Some(b) = self.cur.as_mut().filter(|b| b.candle.open_ms == bucket) {
+            if high > b.high {
+                b.high = high;
+                b.candle.high = c.high;
+            }
+            if low < b.low {
+                b.low = low;
+                b.candle.low = c.low;
+            }
+            b.candle.close = c.close;
+            b.volume += volume;
+            return Ok(None);
+        }
 
-        wtr.write_record([
-            ts.to_rfc3339(),
-            open.to_string(),
-            high.to_string(),
-            low.to_string(),
-            close.to_string(),
-            volume.to_string(),
-        ])?;
+        let done = self.finish();
+        self.cur = Some(Bucket {
+            candle: Candle {
+                open_ms: bucket,
+                ..c
+            },
+            high,
+            low,
+            volume,
+        });
+        Ok(done)
     }
 
-    wtr.flush()?;
-    Ok(())
+    /// Take the bucket in progress, if any.
+    fn finish(&mut self) -> Option<Candle> {
+        self.cur.take().map(|b| Candle {
+            volume: format_scaled(b.volume),
+            ..b.candle
+        })
+    }
+}
+
+/// Writes candles to a CSV and keeps count of what was written.
+struct CsvSink {
+    wtr: Writer<fs::File>,
+    written: usize,
+    last_ms: Option<i64>,
+}
+
+const CSV_HEADER: [&str; 6] = ["timestamp", "open", "high", "low", "close", "volume"];
+
+impl CsvSink {
+    fn create(path: &str) -> Result<Self, Box<dyn Error>> {
+        if let Some(parent) = std::path::Path::new(path).parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let mut wtr = Writer::from_path(path)?;
+        wtr.write_record(CSV_HEADER)?;
+        wtr.flush()?;
+        Ok(CsvSink {
+            wtr,
+            written: 0,
+            last_ms: None,
+        })
+    }
+
+    /// Reopen a partial CSV from an interrupted run to append to it. A last
+    /// line cut off mid-write (crash, kill, power loss) is dropped first, so
+    /// the file only ever holds whole candles.
+    fn reopen(path: &str) -> Result<Self, Box<dyn Error>> {
+        let text = fs::read_to_string(path)?;
+        let mut keep = 0usize; // bytes of whole, valid lines
+        let mut written = 0usize;
+        let mut last_ms = None;
+        for (i, line) in text.split_inclusive('\n').enumerate() {
+            if !line.ends_with('\n') {
+                break; // cut off mid-write
+            }
+            let fields: Vec<&str> = line.trim_end().split(',').collect();
+            if i == 0 {
+                if fields != CSV_HEADER {
+                    return Err(format!("{path} doesn't start with the expected CSV header").into());
+                }
+            } else {
+                let ts = DateTime::parse_from_rfc3339(fields[0]).ok();
+                match ts {
+                    Some(ts) if fields.len() == 6 => {
+                        last_ms = Some(ts.timestamp_millis());
+                        written += 1;
+                    }
+                    _ => break, // a damaged line can only be the last one written
+                }
+            }
+            keep += line.len();
+        }
+        if keep == 0 {
+            // Not even a whole header line: nothing worth keeping.
+            return Self::create(path);
+        }
+        let file = fs::OpenOptions::new().write(true).open(path)?;
+        file.set_len(keep as u64)?;
+        drop(file);
+        let file = fs::OpenOptions::new().append(true).open(path)?;
+        Ok(CsvSink {
+            wtr: Writer::from_writer(file),
+            written,
+            last_ms,
+        })
+    }
+
+    fn write(&mut self, c: &Candle) -> Result<(), Box<dyn Error>> {
+        let ts: DateTime<Utc> = Utc
+            .timestamp_millis_opt(c.open_ms)
+            .single()
+            .ok_or("Encountered an invalid candle timestamp")?;
+        self.wtr.write_record([
+            ts.to_rfc3339().as_str(),
+            &c.open,
+            &c.high,
+            &c.low,
+            &c.close,
+            &c.volume,
+        ])?;
+        self.written += 1;
+        self.last_ms = Some(c.open_ms);
+        Ok(())
+    }
+}
+
+/// What a `.partial` file holds, saved next to it as `<output>.partial.json`,
+/// so a rerun only resumes into a file from the same export.
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct PartialMeta {
+    pair: String,
+    interval: String,
+    start_ms: i64,
+}
+
+/// Open the partial file for this export: resume one left by an earlier run of
+/// the same export, or start a new one. Returns the sink and the export's
+/// start time (the original one when resuming).
+fn open_partial(
+    partial: &str,
+    meta_path: &str,
+    wanted: &PartialMeta,
+    fresh: bool,
+) -> Result<(CsvSink, i64), Box<dyn Error>> {
+    let exists = std::path::Path::new(partial).exists();
+    if exists && !fresh {
+        let meta: PartialMeta = match fs::read_to_string(meta_path) {
+            Ok(text) => serde_json::from_str(&text).map_err(|e| {
+                format!("Can't read {meta_path} ({e}). Rerun with --fresh to start over.")
+            })?,
+            Err(_) => {
+                return Err(format!(
+                    "Found {partial} from an earlier run, but not {meta_path}, so it's unclear \
+                     what it holds. Rerun with --fresh to start over."
+                )
+                .into());
+            }
+        };
+        if meta.pair != wanted.pair || meta.interval != wanted.interval {
+            return Err(format!(
+                "{partial} holds a {} {} export, but this run asks for {} {}. \
+                 Use a different --output, or --fresh to discard it.",
+                meta.pair, meta.interval, wanted.pair, wanted.interval
+            )
+            .into());
+        }
+        return Ok((CsvSink::reopen(partial)?, meta.start_ms));
+    }
+
+    let sink = CsvSink::create(partial)?;
+    fs::write(meta_path, serde_json::to_string(wanted)?)?;
+    Ok((sink, wanted.start_ms))
+}
+
+fn fmt_ms(ms: i64) -> String {
+    Utc.timestamp_millis_opt(ms)
+        .single()
+        .map(|t| t.to_rfc3339())
+        .unwrap_or_default()
 }
 
 fn run(args: Args) -> Result<(), Box<dyn Error>> {
@@ -489,8 +726,36 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
         )
     });
 
+    // Write to a .partial file and rename it at the end, so a failed run never
+    // leaves something that looks like a complete export. Rerunning the same
+    // export resumes after the last candle saved there.
+    let partial = format!("{output}.partial");
+    let meta_path = format!("{partial}.json");
+    let wanted = PartialMeta {
+        pair: pair.clone(),
+        interval: interval.label(),
+        start_ms: start.timestamp_millis(),
+    };
+    let (mut sink, start_ms) = open_partial(&partial, &meta_path, &wanted, args.fresh)?;
+
+    // Fetch from the candle after the last one saved. With grouped seconds,
+    // saved buckets are complete and the next one starts a bucket later.
+    let fetch_from = match (sink.last_ms, &interval) {
+        (Some(last), Interval::Seconds(n)) => last + *n as i64 * 1000,
+        (Some(last), Interval::Native(_)) => last + 1,
+        (None, _) => start_ms,
+    };
+    if let Some(last) = sink.last_ms {
+        println!(
+            "Resuming {partial}: {} candles already saved (from {} to {}).",
+            sink.written,
+            fmt_ms(start_ms),
+            fmt_ms(last)
+        );
+    }
+
     if let Interval::Seconds(n) = interval {
-        let secs = (end - start).num_seconds().max(0) + 1;
+        let secs = ((end.timestamp_millis() - fetch_from) / 1000).max(0) + 1;
         let pages = (secs + PAGE_LIMIT as i64 - 1) / PAGE_LIMIT as i64;
         println!(
             "{}s candles are built from 1s candles: ~{} seconds = ~{} API pages.",
@@ -502,23 +767,74 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
         "Fetching {} candles for {} from {} to {}...",
         interval.label(),
         pair,
-        start.to_rfc3339(),
+        fmt_ms(fetch_from),
         end.to_rfc3339()
     );
 
     let client = Client::builder()
         .user_agent("crypto_management/price-history-export")
+        .timeout(Duration::from_secs(30))
         .build()?;
 
-    let rows = fetch_klines(
-        &client,
-        &pair,
-        &interval.binance_interval(),
-        start.timestamp_millis(),
-        end.timestamp_millis(),
-    )?;
+    let mut grouper = match interval {
+        Interval::Seconds(n) => Some(SecondsGrouper::new(n)),
+        Interval::Native(_) => None,
+    };
 
-    if rows.is_empty() {
+    let fetched = if fetch_from <= end.timestamp_millis() {
+        fetch_klines(
+            &client,
+            &pair,
+            &interval.binance_interval(),
+            fetch_from,
+            end.timestamp_millis(),
+            &mut |page| {
+                for row in page {
+                    let candle = Candle::from_kline(row)?;
+                    match grouper.as_mut() {
+                        Some(g) => {
+                            if let Some(done) = g.push(candle)? {
+                                sink.write(&done)?;
+                            }
+                        }
+                        None => sink.write(&candle)?,
+                    }
+                }
+                // Put each page on disk, so a crash loses at most one page.
+                sink.wtr.flush()?;
+                Ok(())
+            },
+        )
+    } else {
+        Ok(())
+    };
+
+    if let Err(e) = fetched {
+        sink.wtr.flush()?;
+        let saved = match sink.last_ms {
+            Some(last) => format!(
+                "{} candles are saved in {partial} (up to {}).",
+                sink.written,
+                fmt_ms(last)
+            ),
+            None => "No candles were saved yet.".to_string(),
+        };
+        return Err(format!(
+            "{e}\n{saved}\nRerun the same command to resume from there (or add --fresh to start over)."
+        )
+        .into());
+    }
+
+    if let Some(done) = grouper.as_mut().and_then(SecondsGrouper::finish) {
+        sink.write(&done)?;
+    }
+    sink.wtr.flush()?;
+    let written = sink.written;
+    drop(sink);
+    fs::remove_file(&meta_path).ok();
+
+    if written == 0 {
+        fs::remove_file(&partial).ok();
         println!(
             "No data returned for {} ({}). Double-check the symbol/quote pair exists on Binance.",
             pair,
@@ -527,13 +843,8 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
-    let rows = match interval {
-        Interval::Seconds(n) => group_seconds(&rows, n)?,
-        Interval::Native(_) => rows,
-    };
-
-    write_csv(&rows, &output)?;
-    println!("Wrote {} candles to {}", rows.len(), output);
+    fs::rename(&partial, &output)?;
+    println!("Wrote {written} candles to {output}");
     Ok(())
 }
 
@@ -587,6 +898,43 @@ mod tests {
         assert!(parse_scaled("1.123456789").is_err());
     }
 
+    fn group_seconds(rows: &[Value], secs: u32) -> Vec<Candle> {
+        let mut g = SecondsGrouper::new(secs);
+        let mut out = Vec::new();
+        for row in rows {
+            if let Some(done) = g.push(Candle::from_kline(row).unwrap()).unwrap() {
+                out.push(done);
+            }
+        }
+        out.extend(g.finish());
+        out
+    }
+
+    fn c(t: i64, o: &str, h: &str, l: &str, cl: &str, v: &str) -> Candle {
+        Candle {
+            open_ms: t,
+            open: o.into(),
+            high: h.into(),
+            low: l.into(),
+            close: cl.into(),
+            volume: v.into(),
+        }
+    }
+
+    #[test]
+    fn retry_wait_retries_server_and_rate_limit_errors_only() {
+        assert_eq!(retry_wait(500, None, 1), Some(2));
+        assert_eq!(retry_wait(503, None, 3), Some(8));
+        assert_eq!(retry_wait(502, None, 10), Some(MAX_RETRY_WAIT_SECS));
+        assert_eq!(retry_wait(429, Some(5), 1), Some(5));
+        assert_eq!(retry_wait(418, Some(600), 1), Some(600));
+        assert_eq!(retry_wait(400, None, 1), None);
+        assert_eq!(backoff(6), 64);
+        assert_eq!(backoff(7), MAX_RETRY_WAIT_SECS);
+        assert_eq!(backoff(40), MAX_RETRY_WAIT_SECS);
+        assert_eq!(retry_wait(404, None, 1), None);
+    }
+
     #[test]
     fn group_seconds_builds_ohlcv_per_aligned_bucket() {
         // Two 30s buckets: [60_000, 90_000) and [90_000, 120_000).
@@ -596,13 +944,10 @@ mod tests {
             k(89_000, "14", "14", "8", "9", "0.25"),
             k(90_000, "9", "9.5", "9", "9.2", "3"),
         ];
-        let out = group_seconds(&rows, 30).unwrap();
+        let out = group_seconds(&rows, 30);
         assert_eq!(out.len(), 2);
-        assert_eq!(out[0], json!([60_000, "10", "15", "8", "9", "2.00000000"]));
-        assert_eq!(
-            out[1],
-            json!([90_000, "9", "9.5", "9", "9.2", "3.00000000"])
-        );
+        assert_eq!(out[0], c(60_000, "10", "15", "8", "9", "2.00000000"));
+        assert_eq!(out[1], c(90_000, "9", "9.5", "9", "9.2", "3.00000000"));
     }
 
     #[test]
@@ -611,8 +956,109 @@ mod tests {
             k(0, "9.5", "9.5", "9.5", "9.5", "1"),
             k(1_000, "10", "10", "10", "10", "1"),
         ];
-        let out = group_seconds(&rows, 30).unwrap();
-        assert_eq!(out[0], json!([0, "9.5", "10", "9.5", "10", "2.00000000"]));
+        let out = group_seconds(&rows, 30);
+        assert_eq!(out[0], c(0, "9.5", "10", "9.5", "10", "2.00000000"));
+    }
+
+    #[test]
+    fn group_seconds_starts_buckets_on_boundaries_even_mid_bucket() {
+        // The first 1s candle lands at 75s: its bucket still starts at 60s.
+        let rows = vec![k(75_000, "1", "1", "1", "1", "1")];
+        assert_eq!(group_seconds(&rows, 30)[0].open_ms, 60_000);
+    }
+
+    /// A fresh scratch directory for one test.
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "export_price_history_test_{name}_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn meta(pair: &str, interval: &str) -> PartialMeta {
+        PartialMeta {
+            pair: pair.into(),
+            interval: interval.into(),
+            start_ms: 0,
+        }
+    }
+
+    #[test]
+    fn resume_drops_a_line_cut_off_mid_write_and_appends_after_it() {
+        let dir = scratch("cut");
+        let partial = dir.join("x.csv.partial").to_string_lossy().to_string();
+        let meta_path = format!("{partial}.json");
+        fs::write(
+            &partial,
+            "timestamp,open,high,low,close,volume\n\
+             1970-01-01T00:00:00+00:00,1,1,1,1,1.00000000\n\
+             1970-01-01T00:00:30+00:00,2,2,2,2,2.00000000\n\
+             1970-01-01T00:01:00+00:00,3,3",
+        )
+        .unwrap();
+        fs::write(
+            &meta_path,
+            serde_json::to_string(&meta("BTCUSDT", "30s")).unwrap(),
+        )
+        .unwrap();
+
+        let (mut sink, start) =
+            open_partial(&partial, &meta_path, &meta("BTCUSDT", "30s"), false).unwrap();
+        assert_eq!((sink.written, sink.last_ms, start), (2, Some(30_000), 0));
+        sink.write(&c(60_000, "3", "3", "3", "3", "3.00000000"))
+            .unwrap();
+        sink.wtr.flush().unwrap();
+
+        let text = fs::read_to_string(&partial).unwrap();
+        assert_eq!(text.lines().count(), 4);
+        assert!(text.ends_with("1970-01-01T00:01:00+00:00,3,3,3,3,3.00000000\n"));
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn resume_refuses_a_partial_from_another_export() {
+        let dir = scratch("other");
+        let partial = dir.join("x.csv.partial").to_string_lossy().to_string();
+        let meta_path = format!("{partial}.json");
+        fs::write(&partial, "timestamp,open,high,low,close,volume\n").unwrap();
+        fs::write(
+            &meta_path,
+            serde_json::to_string(&meta("ETHUSDT", "30s")).unwrap(),
+        )
+        .unwrap();
+
+        let err = open_partial(&partial, &meta_path, &meta("BTCUSDT", "30s"), false)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("ETHUSDT 30s"), "{err}");
+
+        // --fresh discards it and starts a new one.
+        let (sink, _) = open_partial(&partial, &meta_path, &meta("BTCUSDT", "30s"), true).unwrap();
+        assert_eq!(sink.written, 0);
+        assert!(fs::read_to_string(&meta_path).unwrap().contains("BTCUSDT"));
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn resume_refuses_a_partial_without_its_sidecar() {
+        let dir = scratch("nometa");
+        let partial = dir.join("x.csv.partial").to_string_lossy().to_string();
+        fs::write(&partial, "timestamp,open,high,low,close,volume\n").unwrap();
+        let err = open_partial(
+            &partial,
+            &format!("{partial}.json"),
+            &meta("BTCUSDT", "30s"),
+            false,
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(err.contains("--fresh"), "{err}");
+        fs::remove_dir_all(dir).ok();
     }
 
     #[test]
@@ -621,8 +1067,8 @@ mod tests {
             k(0, "1", "1", "1", "1", "1"),
             k(120_000, "2", "2", "2", "2", "1"),
         ];
-        let out = group_seconds(&rows, 30).unwrap();
+        let out = group_seconds(&rows, 30);
         assert_eq!(out.len(), 2);
-        assert_eq!(out[1][0], json!(120_000));
+        assert_eq!(out[1].open_ms, 120_000);
     }
 }
