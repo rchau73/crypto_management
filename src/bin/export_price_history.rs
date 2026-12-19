@@ -7,6 +7,11 @@
 //   cargo run --bin export_price_history -- --symbol BTC --timeframe 1d --months 24
 //   cargo run --bin export_price_history -- --symbol ETH --timeframe 4h --months 6
 //   cargo run --bin export_price_history -- --symbol SOL --timeframe 1w --months 36 --output sol.csv
+//   cargo run --bin export_price_history -- --symbol BTC --timeframe 30s --days 1
+//
+// Sub-minute candles: Binance serves 1s klines but nothing between 1s and 1m.
+// For `--timeframe Ns` (N a divisor of 60, e.g. 5s, 15s, 30s) the tool fetches
+// 1s klines and groups them into N-second candles locally.
 //
 // Run with --help for the full option list.
 
@@ -64,7 +69,7 @@ Usage:\n  cargo run --bin export_price_history -- [OPTIONS]\n\n\
 Options:\n  \
 --symbol <SYM>    Base asset, e.g. BTC, ETH, SOL (default: {DEFAULT_SYMBOL})\n  \
 --quote <SYM>     Quote asset, e.g. USDT, USD, BTC (default: {DEFAULT_QUOTE}).\n                    Ignored if --symbol already includes a quote (e.g. BTCUSDT).\n  \
---timeframe <TF>  Candle interval: 4h, 1d (day), 1w (week) - also accepts\n                    any raw Binance interval (1m,3m,5m,15m,30m,1h,2h,4h,6h,8h,12h,1d,3d,1w)\n                    (default: {DEFAULT_TIMEFRAME})\n  \
+--timeframe <TF>  Candle interval: 4h, 1d (day), 1w (week) - also accepts\n                    any raw Binance interval (1s,1m,3m,5m,15m,30m,1h,2h,4h,6h,8h,12h,1d,3d,1w).\n                    Ns where N divides 60 (e.g. 5s, 15s, 30s) is built locally\n                    by grouping 1s candles. (default: {DEFAULT_TIMEFRAME})\n  \
 --months <N>      Lookback window in months, e.g. 24 = 2 years (default: {DEFAULT_MONTHS})\n  \
 --weeks <N>       Lookback window in weeks, e.g. 4 = last 4 weeks.\n                    Mutually exclusive with --months and --days.\n  \
 --days <N>        Lookback window in days, e.g. 7 = last 7 days.\n                    Mutually exclusive with --months and --weeks.\n  \
@@ -75,7 +80,8 @@ cargo run --bin export_price_history -- --symbol BTC --timeframe 1d --months 24\
 cargo run --bin export_price_history -- --symbol ETH --timeframe 4h --months 6\n  \
 cargo run --bin export_price_history -- --symbol SOL --timeframe 1w --months 36\n  \
 cargo run --bin export_price_history -- --symbol BTC --timeframe 1d --days 7\n  \
-cargo run --bin export_price_history -- --symbol ETH --timeframe 1d --weeks 4\n"
+cargo run --bin export_price_history -- --symbol ETH --timeframe 1d --weeks 4\n  \
+cargo run --bin export_price_history -- --symbol BTC --timeframe 30s --days 1\n"
     );
 }
 
@@ -168,6 +174,50 @@ fn parse_args() -> Result<Args, String> {
     })
 }
 
+/// What to ask Binance for, and whether to group the result locally.
+#[derive(Debug, PartialEq)]
+enum Interval {
+    /// A native Binance kline interval, written out as returned.
+    Native(String),
+    /// N-second candles (N > 1, N divides 60) built from 1s klines.
+    Seconds(u32),
+}
+
+impl Interval {
+    /// The interval passed to Binance's klines endpoint.
+    fn binance_interval(&self) -> String {
+        match self {
+            Interval::Native(s) => s.clone(),
+            Interval::Seconds(_) => "1s".to_string(),
+        }
+    }
+
+    /// The label used in messages and the default output filename.
+    fn label(&self) -> String {
+        match self {
+            Interval::Native(s) => s.clone(),
+            Interval::Seconds(n) => format!("{n}s"),
+        }
+    }
+}
+
+/// Parse a timeframe, accepting native Binance intervals plus `Ns` buckets.
+fn parse_interval(input: &str) -> Result<Interval, String> {
+    let lower = input.trim().to_lowercase();
+    if let Some(n) = lower.strip_suffix('s').and_then(|d| d.parse::<u32>().ok()) {
+        return match n {
+            1 => Ok(Interval::Native("1s".to_string())),
+            n if n > 1 && 60 % n == 0 => Ok(Interval::Seconds(n)),
+            _ => Err(format!(
+                "Unsupported timeframe '{}'. Second candles must divide 60 \
+                 (1s, 2s, 3s, 4s, 5s, 6s, 10s, 12s, 15s, 20s, 30s).",
+                input
+            )),
+        };
+    }
+    normalize_interval(input).map(Interval::Native)
+}
+
 /// Map user-friendly timeframe aliases (day/week/4hours/...) onto the raw
 /// interval strings Binance's klines endpoint expects, while still allowing
 /// any valid Binance interval to pass through untouched.
@@ -182,7 +232,8 @@ fn normalize_interval(input: &str) -> Result<String, String> {
         _ => {
             return Err(format!(
                 "Unsupported timeframe '{}'. Use one of: 4h, 1d (day), 1w (week), \
-                 or a raw Binance interval (1m,3m,5m,15m,30m,1h,2h,4h,6h,8h,12h,1d,3d,1w).",
+                 or a raw Binance interval (1s,1m,3m,5m,15m,30m,1h,2h,4h,6h,8h,12h,1d,3d,1w), \
+                 or Ns where N divides 60 (e.g. 30s).",
                 input
             ));
         }
@@ -263,6 +314,103 @@ fn fetch_klines(
     Ok(all_rows)
 }
 
+/// Parse a Binance decimal string ("123.45600000") into an integer scaled by
+/// 10^8, so volumes can be summed exactly. Binance quotes at most 8 decimals.
+fn parse_scaled(s: &str) -> Result<i128, String> {
+    const SCALE: usize = 8;
+    let (int_part, frac_part) = s.split_once('.').unwrap_or((s, ""));
+    if frac_part.len() > SCALE {
+        return Err(format!("Value '{s}' has more than {SCALE} decimals"));
+    }
+    let int: i128 = if int_part.is_empty() {
+        0
+    } else {
+        int_part
+            .parse()
+            .map_err(|_| format!("Invalid number '{s}'"))?
+    };
+    let frac_padded = format!("{frac_part:0<SCALE$}");
+    let frac: i128 = frac_padded
+        .parse()
+        .map_err(|_| format!("Invalid number '{s}'"))?;
+    Ok(int * 100_000_000 + frac)
+}
+
+fn format_scaled(v: i128) -> String {
+    format!("{}.{:08}", v / 100_000_000, v % 100_000_000)
+}
+
+/// Group 1s klines into `bucket_secs`-second candles. Each bucket starts on a
+/// multiple of `bucket_secs` (UTC): open = first open, high = max high,
+/// low = min low, close = last close, volume = sum of volumes. Price strings
+/// are kept verbatim. Rows must be sorted by open time, as Binance returns them.
+/// Output rows use the same shape as raw klines (open time, O, H, L, C, V).
+fn group_seconds(rows: &[Value], bucket_secs: u32) -> Result<Vec<Value>, Box<dyn Error>> {
+    let bucket_ms = bucket_secs as i64 * 1000;
+    let mut out: Vec<Value> = Vec::new();
+    // (bucket_start, open, high, low, close, volume_scaled)
+    let mut cur: Option<(i64, String, String, String, String, i128)> = None;
+
+    let field = |row: &Value, i: usize| -> Result<String, Box<dyn Error>> {
+        row.get(i)
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| format!("Malformed kline row: {row}").into())
+    };
+    let price = |s: &str| -> Result<f64, Box<dyn Error>> {
+        s.parse::<f64>()
+            .map_err(|_| format!("Invalid price '{s}'").into())
+    };
+    let flush = |out: &mut Vec<Value>, c: (i64, String, String, String, String, i128)| {
+        out.push(serde_json::json!([
+            c.0,
+            c.1,
+            c.2,
+            c.3,
+            c.4,
+            format_scaled(c.5)
+        ]));
+    };
+
+    for row in rows {
+        let t = row
+            .get(0)
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| format!("Malformed kline row: {row}"))?;
+        let bucket = t.div_euclid(bucket_ms) * bucket_ms;
+        let (o, h, l, c) = (
+            field(row, 1)?,
+            field(row, 2)?,
+            field(row, 3)?,
+            field(row, 4)?,
+        );
+        let v = parse_scaled(&field(row, 5)?)?;
+
+        match cur.as_mut() {
+            Some(b) if b.0 == bucket => {
+                if price(&h)? > price(&b.2)? {
+                    b.2 = h;
+                }
+                if price(&l)? < price(&b.3)? {
+                    b.3 = l;
+                }
+                b.4 = c;
+                b.5 += v;
+            }
+            _ => {
+                if let Some(done) = cur.take() {
+                    flush(&mut out, done);
+                }
+                cur = Some((bucket, o, h, l, c, v));
+            }
+        }
+    }
+    if let Some(done) = cur {
+        flush(&mut out, done);
+    }
+    Ok(out)
+}
+
 fn write_csv(rows: &[Value], path: &str) -> Result<(), Box<dyn Error>> {
     if let Some(parent) = std::path::Path::new(path).parent() {
         if !parent.as_os_str().is_empty() {
@@ -300,10 +448,10 @@ fn write_csv(rows: &[Value], path: &str) -> Result<(), Box<dyn Error>> {
 }
 
 fn run(args: Args) -> Result<(), Box<dyn Error>> {
-    let interval = normalize_interval(&args.timeframe)?;
+    let interval = parse_interval(&args.timeframe)?;
     let pair = resolve_pair(&args.symbol, &args.quote);
 
-    let end = Utc::now();
+    let mut end = Utc::now();
     let start = match args.lookback {
         Lookback::Months(n) => end
             .checked_sub_months(Months::new(n))
@@ -316,18 +464,43 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
             .ok_or("Failed to compute start date from --days")?,
     };
 
+    // For grouped second candles, align the window to whole buckets so the
+    // first and last candles are complete (the one still forming is left out).
+    let mut start = start;
+    if let Interval::Seconds(n) = interval {
+        let bucket_ms = n as i64 * 1000;
+        let align = |t: DateTime<Utc>| -> Result<DateTime<Utc>, Box<dyn Error>> {
+            let ms = t.timestamp_millis().div_euclid(bucket_ms) * bucket_ms;
+            Ok(Utc
+                .timestamp_millis_opt(ms)
+                .single()
+                .ok_or("Failed to align window to candle size")?)
+        };
+        start = align(start)?;
+        end = align(end)? - ChronoDuration::milliseconds(1);
+    }
+
     let output = args.output.clone().unwrap_or_else(|| {
         format!(
             "exports/{}_{}_{}.csv",
             pair,
-            interval,
+            interval.label(),
             args.lookback.label()
         )
     });
 
+    if let Interval::Seconds(n) = interval {
+        let secs = (end - start).num_seconds().max(0) + 1;
+        let pages = (secs + PAGE_LIMIT as i64 - 1) / PAGE_LIMIT as i64;
+        println!(
+            "{}s candles are built from 1s candles: ~{} seconds = ~{} API pages.",
+            n, secs, pages
+        );
+    }
+
     println!(
         "Fetching {} candles for {} from {} to {}...",
-        interval,
+        interval.label(),
         pair,
         start.to_rfc3339(),
         end.to_rfc3339()
@@ -340,7 +513,7 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
     let rows = fetch_klines(
         &client,
         &pair,
-        &interval,
+        &interval.binance_interval(),
         start.timestamp_millis(),
         end.timestamp_millis(),
     )?;
@@ -348,10 +521,16 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
     if rows.is_empty() {
         println!(
             "No data returned for {} ({}). Double-check the symbol/quote pair exists on Binance.",
-            pair, interval
+            pair,
+            interval.label()
         );
         return Ok(());
     }
+
+    let rows = match interval {
+        Interval::Seconds(n) => group_seconds(&rows, n)?,
+        Interval::Native(_) => rows,
+    };
 
     write_csv(&rows, &output)?;
     println!("Wrote {} candles to {}", rows.len(), output);
@@ -371,5 +550,79 @@ fn main() {
     if let Err(e) = run(args) {
         eprintln!("Error: {}", e);
         process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn k(t: i64, o: &str, h: &str, l: &str, c: &str, v: &str) -> Value {
+        json!([t, o, h, l, c, v, t + 999, "0", 1, "0", "0", "0"])
+    }
+
+    #[test]
+    fn parse_interval_accepts_seconds_that_divide_60() {
+        assert_eq!(parse_interval("1s"), Ok(Interval::Native("1s".into())));
+        assert_eq!(parse_interval("30s"), Ok(Interval::Seconds(30)));
+        assert_eq!(parse_interval("15S"), Ok(Interval::Seconds(15)));
+        assert!(parse_interval("7s").is_err());
+        assert!(parse_interval("0s").is_err());
+        assert!(parse_interval("90s").is_err());
+        assert_eq!(parse_interval("day"), Ok(Interval::Native("1d".into())));
+    }
+
+    #[test]
+    fn scaled_decimals_round_trip_and_sum_exactly() {
+        assert_eq!(
+            parse_scaled("0.10000000").unwrap() + parse_scaled("0.2").unwrap(),
+            parse_scaled("0.3").unwrap()
+        );
+        assert_eq!(
+            format_scaled(parse_scaled("123456789012.12345678").unwrap()),
+            "123456789012.12345678"
+        );
+        assert_eq!(format_scaled(parse_scaled("5").unwrap()), "5.00000000");
+        assert!(parse_scaled("1.123456789").is_err());
+    }
+
+    #[test]
+    fn group_seconds_builds_ohlcv_per_aligned_bucket() {
+        // Two 30s buckets: [60_000, 90_000) and [90_000, 120_000).
+        let rows = vec![
+            k(60_000, "10", "12", "9", "11", "1.5"),
+            k(61_000, "11", "15", "10", "14", "0.25"),
+            k(89_000, "14", "14", "8", "9", "0.25"),
+            k(90_000, "9", "9.5", "9", "9.2", "3"),
+        ];
+        let out = group_seconds(&rows, 30).unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0], json!([60_000, "10", "15", "8", "9", "2.00000000"]));
+        assert_eq!(
+            out[1],
+            json!([90_000, "9", "9.5", "9", "9.2", "3.00000000"])
+        );
+    }
+
+    #[test]
+    fn group_seconds_compares_prices_numerically_not_as_text() {
+        let rows = vec![
+            k(0, "9.5", "9.5", "9.5", "9.5", "1"),
+            k(1_000, "10", "10", "10", "10", "1"),
+        ];
+        let out = group_seconds(&rows, 30).unwrap();
+        assert_eq!(out[0], json!([0, "9.5", "10", "9.5", "10", "2.00000000"]));
+    }
+
+    #[test]
+    fn group_seconds_skips_gaps_without_inventing_candles() {
+        let rows = vec![
+            k(0, "1", "1", "1", "1", "1"),
+            k(120_000, "2", "2", "2", "2", "1"),
+        ];
+        let out = group_seconds(&rows, 30).unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[1][0], json!(120_000));
     }
 }
